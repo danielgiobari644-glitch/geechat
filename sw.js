@@ -1,13 +1,13 @@
 /* GeeChat — app shell service worker.
    Caches only static application assets. Never caches conversations,
    messages or any authenticated API responses. */
-const VERSION = 'geechat-v6';
+const VERSION = 'geechat-v7';
 const SHELL = [
   './index.html',
-  './styles.css',
+  './styles.css?v=7',
   './manifest.json',
   './firebase-config.js',
-  './app.js',
+  './app.js?v=7',
   './firebase.js',
   './auth.js',
   './database.js',

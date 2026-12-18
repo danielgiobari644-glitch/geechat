@@ -6,15 +6,40 @@
   <title>GeeChat — redirecting…</title>
   <script>
     // Fallback for hosts that return 404 for a directory URL ("…/geechat/")
-    // instead of serving index.html. If this page is served for such a URL,
-    // bounce to the real entry point, preserving the query and hash.
-    // On hosts with proper directory indexing this file is never used.
+    // instead of serving index.html (Firebase Hosting and GitHub Pages both
+    // serve this file WITH a 404 status for unmatched paths).
+    //
+    // The naive fix — location.replace('./index.html') — loops forever when
+    // the app does not actually live in that folder (e.g. the app is at the
+    // site root but the URL was /geechat/). So instead: probe index.html in
+    // the current folder, then every ancestor folder up to the site root,
+    // and go to the first one that really exists. Query and hash survive.
     (function () {
-      var t = (location.search || '') + (location.hash || '');
-      location.replace('./index.html' + t);
+      var keep = (location.search || '') + (location.hash || '');
+      var dir = location.pathname.replace(/[^/]*$/, ''); // current dir, trailing "/"
+      var parts = dir.split('/');                        // "/a/geechat/" → ["", "a", "geechat", ""]
+      var cands = [];
+      for (var i = parts.length - 1; i >= 1; i--) {
+        var p = parts.slice(0, i).join('/').replace(/\/+$/, '');
+        if (p === '') p = '/';
+        var c = (p === '/' ? '' : p) + '/index.html';
+        if (cands[cands.length - 1] !== c) cands.push(c);
+      }
+      if (!cands.length) cands = ['/index.html'];
+
+      function go(url) { location.replace(url + keep); }
+      // Fetch (not HEAD — some hosts reject it) a tiny byte range; any 2xx/206
+      // means a real index.html lives there. If nothing responds (fully
+      // offline), fall back to the nearest candidate.
+      (function probe(k) {
+        if (k >= cands.length) { go(cands[0]); return; }
+        fetch(cands[k], { headers: { 'Range': 'bytes=0-63' } })
+          .then(function (r) { (r.ok ? go(cands[k]) : probe(k + 1)); })
+          .catch(function () { probe(k + 1); });
+      })(0);
     })();
   </script>
-  <meta http-equiv="refresh" content="0; url=./index.html">
+  <noscript><meta http-equiv="refresh" content="0; url=./index.html"></noscript>
 </head>
 <body>
   <p style="font-family: system-ui, sans-serif; padding: 2rem;">Opening GeeChat… <a href="./index.html">Continue</a></p>
