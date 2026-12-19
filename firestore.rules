@@ -35,7 +35,10 @@ service cloud.firestore {
 
     // ---------- usernames (unique reservation) ----------
     match /usernames/{name} {
-      allow read: if signedIn();
+      // Publicly readable: the live availability check runs BEFORE sign-up,
+      // while the visitor is not authenticated yet. Contents are non-private
+      // ({uid, createdAt}) — writes stay locked to the claimer.
+      allow read: if true;
       // A username can only be claimed while pointing at the caller.
       allow create: if signedIn() && request.resource.data.uid == uid();
       allow update, delete: if signedIn() && resource.data.uid == uid();

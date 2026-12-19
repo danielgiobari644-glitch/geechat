@@ -173,7 +173,17 @@ async function doRegister(e) {
   registering = true;
   try {
     const lower = username.toLowerCase();
-    if (!(await isUsernameAvailable(lower))) {
+    // The availability pre-check is a UX nicety, never a gate: it reads
+    // Firestore BEFORE this visitor is authenticated, which the security
+    // rules reject with permission-denied — that used to abort registration
+    // before createUser even ran, so nobody could ever sign up. On a failed
+    // check, continue optimistically: the reserveUsername transaction below
+    // is the atomic enforcement and reports a taken name for real.
+    let available = true;
+    try {
+      available = await isUsernameAvailable(lower);
+    } catch { /* cannot verify pre-auth — let the transaction decide */ }
+    if (!available) {
       busy(btn, false);
       return setAuthError('That username is already taken. Try another.');
     }
@@ -212,7 +222,9 @@ async function doRegister(e) {
     } else if (err.code === 'auth/email-already-in-use') {
       setAuthError('An account with this email already exists. Sign in instead.');
     } else {
-      setAuthError(friendlyAuthError(err));
+      // Firestore failures (rules, indexes, network) deserve honest messages —
+      // friendlyAuthError alone reduces them to "Something went wrong".
+      setAuthError(friendlyDbError(err));
       // The auth account may exist without a profile — sign out so the
       // next attempt starts clean instead of hanging in a half-created state.
       if (fb.auth.currentUser) await signOut(fb.auth).catch(() => {});
@@ -292,7 +304,8 @@ function completeProfileSetup(user) {
     hint.className = 'f-hint';
     if (!USERNAME_RE.test(v)) { hint.textContent = '3–20 letters, numbers, dots or underscores'; return; }
     const id = ++checking;
-    const ok = await isUsernameAvailable(v.toLowerCase());
+    let ok = false;
+    try { ok = await isUsernameAvailable(v.toLowerCase()); } catch { /* hint stays neutral */ }
     if (id !== checking) return;
     hint.textContent = ok ? 'Available ✓' : 'Already taken';
     hint.className = `f-hint ${ok ? 'ok' : 'bad'}`;
@@ -316,7 +329,7 @@ function completeProfileSetup(user) {
       // auth-state observer will not re-fire for this session).
       await finalizeSignIn(user);
     } catch (e2) {
-      err.textContent = e2.code === 'username-taken' ? 'That username is already taken.' : e2.message;
+      err.textContent = e2.code === 'username-taken' ? 'That username is already taken.' : friendlyDbError(e2);
       err.classList.remove('hidden');
     }
   });

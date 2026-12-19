@@ -1,13 +1,13 @@
 /* GeeChat — app shell service worker.
    Caches only static application assets. Never caches conversations,
    messages or any authenticated API responses. */
-const VERSION = 'geechat-v7';
+const VERSION = 'geechat-v9';
 const SHELL = [
   './index.html',
-  './styles.css?v=7',
+  './styles.css?v=8',
   './manifest.json',
   './firebase-config.js',
-  './app.js?v=7',
+  './app.js?v=8',
   './firebase.js',
   './auth.js',
   './database.js',
@@ -56,20 +56,30 @@ self.addEventListener('fetch', (event) => {
   // stay in the shell cache — they are static, same-origin assets.
   if (url.pathname.startsWith('/__/') || url.pathname.startsWith('/__')) return;
 
-  if (event.request.mode === 'navigate') {
+  // Code (HTML/JS/CSS): NETWORK-FIRST with cache fallback. Stale-while-
+  // revalidate here mixed fresh index.html with OLD cached modules on the
+  // first load after a redeploy — broken boots for one reload. Offline users
+  // still get the cached shell.
+  const dest = event.request.destination;
+  if (event.request.mode === 'navigate' || dest === 'script' || dest === 'style') {
     event.respondWith(
-      fetch(event.request)
+      // cache:'no-store' — Firebase Hosting sends max-age=3600 for plain
+      // assets, which would otherwise serve an hour-old module after a fix.
+      fetch(event.request, { cache: 'no-store' })
         .then((res) => {
-          const copy = res.clone();
-          caches.open(VERSION).then((c) => c.put('./index.html', copy)).catch(() => {});
+          if (res.ok) {
+            const copy = res.clone();
+            const key = event.request.mode === 'navigate' ? './index.html' : event.request;
+            caches.open(VERSION).then((c) => c.put(key, copy)).catch(() => {});
+          }
           return res;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(() => caches.match(event.request.mode === 'navigate' ? './index.html' : event.request))
     );
     return;
   }
 
-  // Static assets: stale-while-revalidate
+  // Other static assets (fonts, icons, manifest): stale-while-revalidate
   event.respondWith(
     caches.match(event.request).then((cached) => {
       const fetchPromise = fetch(event.request).then((res) => {

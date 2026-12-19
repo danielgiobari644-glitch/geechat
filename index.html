@@ -28,9 +28,9 @@
       document.documentElement.dataset.theme = p;
     } catch (e) { document.documentElement.dataset.theme = 'light'; }
   </script>
-  <!-- The ?v=7 query busts any cache (old service workers cache by exact
+  <!-- The ?v=8 query busts any cache (old service workers cache by exact
        URL): even a stale shell fetches the fresh stylesheet and modules. -->
-  <link rel="stylesheet" href="styles.css?v=7">
+  <link rel="stylesheet" href="styles.css?v=8">
 </head>
 <body>
 
@@ -337,6 +337,6 @@
   </script>
   <!-- firebase-config.js (the only file you edit) is loaded by firebase.js at
        boot — dynamically, so a bad paste there can never crash the app. -->
-  <script type="module" src="app.js?v=7"></script>
+  <script type="module" src="app.js?v=8"></script>
 </body>
 </html>
