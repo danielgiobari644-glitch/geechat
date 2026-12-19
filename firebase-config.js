@@ -13,13 +13,13 @@
 
 // ---- FIREBASE CONFIG START — replace everything between these markers ----
 const firebaseConfig = {
-  apiKey: "AIzaSyBx47JIOOUPG4lovrBY1s7yP7A8tnDc9QY",
-  authDomain: "geechat12.firebaseapp.com",
-  projectId: "geechat12",
-  storageBucket: "geechat12.firebasestorage.app",
-  messagingSenderId: "439323791584",
-  appId: "1:439323791584:web:00568cc529ed916a964085",
-  measurementId: "G-9S25SHGWJT"
+  apiKey: "AIzaSyCJZ2v3MM3jgpG9T2KqlKSZUxVi4M6PebI",
+  authDomain: "giolynk.firebaseapp.com",
+  projectId: "giolynk",
+  storageBucket: "giolynk.firebasestorage.app",
+  messagingSenderId: "227297163584",
+  appId: "1:227297163584:web:09a694c6af38350155e2a5",
+  measurementId: "G-SF7PJSML66"
 };
 // ---- FIREBASE CONFIG END ----
 
