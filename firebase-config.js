@@ -13,13 +13,13 @@
 
 // ---- FIREBASE CONFIG START — replace everything between these markers ----
 const firebaseConfig = {
-  apiKey: "AIzaSyCJZ2v3MM3jgpG9T2KqlKSZUxVi4M6PebI",
-  authDomain: "giolynk.firebaseapp.com",
-  projectId: "giolynk",
-  storageBucket: "giolynk.firebasestorage.app",
-  messagingSenderId: "227297163584",
-  appId: "1:227297163584:web:09a694c6af38350155e2a5",
-  measurementId: "G-SF7PJSML66"
+  apiKey: "AIzaSyADYoxE4PrnzpA3bebDyG1wdzbNOFa_8p0",
+  authDomain: "geevox.firebaseapp.com",
+  databaseURL: "https://geevox-default-rtdb.firebaseio.com",
+  projectId: "geevox",
+  storageBucket: "geevox.firebasestorage.app",
+  messagingSenderId: "755614550046",
+  appId: "1:755614550046:web:61e36ca92a92af5668c60f"
 };
 // ---- FIREBASE CONFIG END ----
 
