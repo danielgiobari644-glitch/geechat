@@ -38,7 +38,7 @@ const GEECHAT_GIF = {
 // ---- Background push (VAPID) — optional ------------------------------------
 // Firebase console → Project settings → Cloud Messaging → Web Push certificates.
 // Empty string = in-app notifications work; background push won't register.
-const GEECHAT_VAPID = "";
+const GEECHAT_VAPID = "BP6xdESWdAEHrC8QGQQ0uXmLKhURWVEC0UmuZd3hYmOY1Saxh28snyIDQwZyRuBtfnm_fzcRE2i1sgMC3gXZbno";
 
 // ---- Assembly (do not edit below this line) --------------------------------
 self.GEECHAT_CONFIG = {
