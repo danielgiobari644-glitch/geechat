@@ -1,403 +1,298 @@
-// GeeChat — authentication: register, login, Google sign-in, reset, logout.
+/* GeeChat — auth.js
+   Welcome screen: registration (unique username reservation), login,
+   Google sign-in, password reset, password visibility, theme toggle. */
+
 import {
-  createUserWithEmailAndPassword, signInWithEmailAndPassword, signInWithRedirect,
-  getRedirectResult, sendPasswordResetEmail, signOut, onAuthStateChanged, updateProfile, GoogleAuthProvider, deleteUser,
-} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { getDoc, runTransaction } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
-import { fs as fb, friendlyAuthError } from './firebase.js';
-import {
-  store, userRef, reserveUsername, isUsernameAvailable, USERNAME_RE, serverTimestamp,
-  loadFriendState, loadBlocks, loadGroupInvites, DEFAULT_SETTINGS, startPresence,
-} from './database.js';
-import { el, qs, qsa, icon, hydrateIcons, openModal } from './ui.js';
-import { pickFile, uploadMedia, sizedUrl } from './media.js';
+  auth, db, GoogleProvider,
+  createUserWithEmailAndPassword, signInWithEmailAndPassword, signInWithPopup,
+  sendPasswordResetEmail, setPersistence, browserLocalPersistence,
+  browserSessionPersistence, updateProfile,
+  doc, getDoc, setDoc, runTransaction, serverTimestamp,
+} from './firebase.js';
+import { state, bus } from './store.js';
+import { runTxOrFallback } from './database.js';
+import { $, $$, esc, toast, renderIcons, debounce } from './ui.js';
+import { uploadImageFile } from './media.js';
 
-let authReadyCb = null;
+const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 
-export function initAuth({ onReady }) {
-  authReadyCb = onReady;
-  // Google sign-in uses the redirect flow: many static hosts send
-  // Cross-Origin-Opener-Policy headers that silently break the popup
-  // handshake (popup.ts "would block the window.closed call" spam).
-  // Capture the redirect result — and any redirect error — once at boot.
-  getRedirectResult(fb.auth).catch(err => {
-    setAuthError(friendlyAuthError(err));
-  });
-  onAuthStateChanged(fb.auth, async user => {
-    if (user) {
-      try {
-        // Enter the app when a profile exists; otherwise the user still has
-        // to pick a username (interrupted registration / first Google sign-in).
-        // During registration the profile is written a moment later by
-        // doRegister itself, so don't stack the setup modal on top of it.
-        if (!(await finalizeSignIn(user))) {
-          if (registering) return;
-          await completeProfileSetup(user);
-        }
-      } catch (err) {
-        // Never leave the user stuck on the auth view without a word.
-        setAuthError(friendlyDbError(err));
-        onReady(false);
-      }
-    } else {
-      store.me = null;
-      store.uid = null;
-      onReady(false);
-    }
-  });
-}
+let registering = false;
+export function isRegistering() { return registering; }
 
-// Shared "profile found → enter the app" path. Returns false when the
-// signed-in user has no profile document yet, so the caller can run profile
-// setup instead. The auth-state observer, the setup-modal Save and
-// registration all funnel through here: the observer alone never re-fires
-// after the profile is created mid-session, which used to leave new users
-// stuck on the login page after picking a username.
-async function finalizeSignIn(user) {
-  if (store.uid === user.uid && store.me) return true; // already entered
-  const snap = await getDoc(userRef(user.uid));
-  if (!snap.exists()) return false;
-  const data = { id: snap.id, ...snap.data() };
-  store.me = data;
-  store.uid = user.uid;
-  store.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
-  try {
-    await Promise.all([loadFriendState(), loadBlocks(), loadGroupInvites()]);
-    startPresence();
-  } catch (err) {
-    // Never brick entering the app because a side-collection read failed
-    // (e.g. a missing composite index): enter anyway and warn in the console.
-    console.warn('[GeeChat] Some account state failed to load:', err?.code || '', err?.message || '');
-  }
-  authReadyCb?.(true);
-  return true;
-}
-
-// Firestore/other non-auth failures deserve honest messages, not "try again".
-function friendlyDbError(err) {
-  const code = err?.code || '';
-  const detail = String(err?.message || '');
-  if (/failed-precondition|requires an index/i.test(code + detail)) {
-    return 'A database index is missing. Run "firebase deploy --only firestore:indexes" (README §2, Step 3) or click the index link in the browser console error, then reload.';
-  }
-  if (/permission-denied/.test(code + detail)) {
-    return 'The database refused access. Deploy firestore.rules (README §2, Step 3) and reload.';
-  }
-  if (/not-found|NOT_FOUND|database/.test(code + detail)) {
-    return 'Cannot reach the Firestore database. Create it in the Firebase console (README §2, Step 3).';
-  }
-  if (/unavailable|network|failed/i.test(code + detail)) {
-    return 'Network error — the database is unreachable. Check your connection and try again.';
-  }
-  return friendlyAuthError(err);
-}
-
-// ---------- auth view ----------
-let pendingAvatar = null;
-let registering = false; // true while a registration is mid-flight (profile not yet written)
-
-export function showAuthView(mode = 'login') {
-  qs('#landingView').classList.add('hidden');
-  qs('#authView').classList.remove('hidden');
-  qs('#appView').classList.add('hidden');
-  setMode(mode);
-}
-
-// The marketing landing page — separate from the login screen. Boot shows
-// this first; the CTAs open the auth view, and the auth view's Home pill
-// returns here.
-export function showLandingView() {
-  qs('#landingView').classList.remove('hidden');
-  qs('#authView').classList.add('hidden');
-  qs('#appView').classList.add('hidden');
-}
-
-function setAuthError(msg) {
-  const box = qs('#authError');
-  if (!msg) { box.classList.add('hidden'); box.innerHTML = ''; return; }
-  box.innerHTML = '';
-  box.append(icon('alert-circle', 'ic-16'), el('span', { text: msg }));
-  box.classList.remove('hidden');
-}
-function setAuthSuccess(msg) {
-  const box = qs('#authSuccess');
-  box.textContent = msg;
-  box.classList.remove('hidden');
-}
-function hideBanners() { setAuthError(null); qs('#authSuccess').classList.add('hidden'); }
-
-function setMode(mode) {
-  hideBanners();
-  qs('#loginForm').classList.toggle('hidden', mode !== 'login');
-  qs('#registerForm').classList.toggle('hidden', mode !== 'register');
-  qs('#resetForm').classList.toggle('hidden', mode !== 'reset');
-  qs('#authDivider').classList.toggle('hidden', mode === 'reset');
-  qs('#googleBtn').classList.toggle('hidden', mode === 'reset');
-  qs('#authSwitch').classList.toggle('hidden', mode === 'reset');
-  const titles = {
-    login: ['Welcome Back!', 'Sign in to continue your journey'],
-    register: ['Create your account', 'Join GeeChat and start chatting today'],
-    reset: ['Reset password', 'We will email you a secure reset link'],
+export function authErrorMessage(code) {
+  const map = {
+    'auth/invalid-email': 'That email address doesn\'t look right.',
+    'auth/missing-password': 'Please enter your password.',
+    'auth/wrong-password': 'Incorrect email or password.',
+    'auth/invalid-credential': 'Incorrect email or password.',
+    'auth/user-not-found': 'No account found with that email.',
+    'auth/email-already-in-use': 'An account with this email already exists. Try signing in.',
+    'auth/weak-password': 'Password is too weak — use at least 6 characters.',
+    'auth/too-many-requests': 'Too many attempts. Please wait a moment and try again.',
+    'auth/network-request-failed': 'You appear to be offline. Check your connection and try again.',
+    'auth/popup-blocked': 'The sign-in window was blocked by the browser. Allow popups and try again.',
+    'auth/popup-closed-by-user': 'Sign-in was cancelled.',
+    'auth/cancelled-popup-request': 'Sign-in was cancelled.',
+    'auth/unauthorized-domain': 'Sign-in from this address is not enabled yet. The app owner needs to allow this domain in the console.',
+    'auth/operation-not-allowed': 'This sign-in method is not enabled for the app yet.',
   };
-  const [t, s] = titles[mode];
-  qs('#authTitle').textContent = t;
-  qs('#authSub').textContent = s;
-  qs('#switchAuthBtn').textContent = mode === 'login' ? 'Register' : 'Sign in';
-  qs('#googleBtnLabel').textContent = mode === 'register' ? 'Sign up with Google' : 'Continue with Google';
-  qs('#loginEmail').value = '';
-  qs('#loginPassword').value = '';
+    return map[code] || (code ? `Something went wrong (${code}). Please try again.` : 'Something went wrong. Please try again.');
 }
 
-function busy(btn, isBusy) {
-  btn.disabled = isBusy;
-  btn.querySelectorAll('.spinner').forEach(s => s.remove());
-  if (isBusy) btn.append(el('span', { class: 'spinner' }));
+function showMsg(id, text, kind = 'error') {
+  const el = $(id);
+  el.hidden = false;
+  el.textContent = text;
+  el.className = `form-msg ${kind}`;
+}
+function clearMsg(id) { const el = $(id); el.hidden = true; el.textContent = ''; }
+function busy(btn, on, labelBusy = 'Please wait…') {
+  if (on) {
+    btn.dataset.label = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span><span>${esc(labelBusy)}</span>`;
+  } else {
+    btn.disabled = false;
+    btn.innerHTML = btn.dataset.label;
+    renderIcons(btn);
+  }
 }
 
-async function doRegister(e) {
-  e.preventDefault();
-  hideBanners();
-  const name = qs('#regName').value.trim();
-  const username = qs('#regUsername').value.trim();
-  const email = qs('#regEmail').value.trim();
-  const password = qs('#regPassword').value;
-  const bio = qs('#regBio').value.trim();
+/* ── Mode switching ────────────────────────────────────────────────── */
+function switchMode(mode) {
+  ['login', 'register', 'reset'].forEach(m => {
+    $(`#auth${m[0].toUpperCase()}${m.slice(1)}`).classList.toggle('hidden', m !== mode);
+  });
+}
+export function initAuthScreen() {
+  $('#toRegister').onclick = () => switchMode('register');
+  $('#toLogin').onclick = () => switchMode('login');
+  $('#toReset').onclick = () => switchMode('reset');
+  $('#backToLogin').onclick = () => switchMode('login');
 
-  if (name.length < 2) return setAuthError('Please enter your display name.');
-  if (!USERNAME_RE.test(username)) return setAuthError('Usernames use 3–20 letters, numbers, dots or underscores.');
-  if (!/^\S+@\S+\.\S+$/.test(email)) return setAuthError('Please enter a valid email address.');
-  if (password.length < 8) return setAuthError('Password must be at least 8 characters.');
+  /* password visibility */
+  $$('.eye').forEach(btn => {
+    btn.onclick = () => {
+      const input = $(`#${btn.dataset.eyeFor}`);
+      input.type = input.type === 'password' ? 'text' : 'password';
+    };
+  });
 
-  const btn = qs('#registerBtn');
-  busy(btn, true);
-  registering = true;
+  /* theme toggle on welcome screen */
+  $('#authThemeToggle').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    bus.emit('theme:set', cur === 'light' ? 'dark' : 'light');
+  };
+
+  /* live username availability */
+  const unameInput = $('#regUsername');
+  unameInput.addEventListener('input', debounce(checkUsername, 350));
+
+  /* profile picture preview */
+  $('#regPhoto').addEventListener('change', e => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (f.size > 8 * 1048576) { toast('Image is too large (max 8 MB)', 'error'); e.target.value = ''; return; }
+    if (!f.type.startsWith('image/')) { toast('Please choose an image file', 'error'); e.target.value = ''; return; }
+    const url = URL.createObjectURL(f);
+    const prev = $('#regPhotoPrev');
+    prev.src = url; prev.hidden = false;
+    $('#regPhotoIco').style.display = 'none';
+  });
+
+  $('#loginForm').addEventListener('submit', onLogin);
+  $('#registerForm').addEventListener('submit', onRegister);
+  $('#resetForm').addEventListener('submit', onReset);
+  $('#googleBtn').onclick = onGoogle;
+  renderIcons($('#authScreen'));
+}
+
+async function checkUsername() {
+  const raw = $('#regUsername').value.trim().toLowerCase();
+  const el = $('#unameState');
+  el.textContent = ''; el.className = 'uname-state';
+  if (!raw) return;
+  if (!USERNAME_RE.test(raw)) {
+    el.textContent = '3–20 chars: a-z, 0-9, _';
+    el.classList.add('bad');
+    return;
+  }
   try {
-    const lower = username.toLowerCase();
-    // The availability pre-check is a UX nicety, never a gate: it reads
-    // Firestore BEFORE this visitor is authenticated, which the security
-    // rules reject with permission-denied — that used to abort registration
-    // before createUser even ran, so nobody could ever sign up. On a failed
-    // check, continue optimistically: the reserveUsername transaction below
-    // is the atomic enforcement and reports a taken name for real.
-    let available = true;
-    try {
-      available = await isUsernameAvailable(lower);
-    } catch { /* cannot verify pre-auth — let the transaction decide */ }
-    if (!available) {
-      busy(btn, false);
-      return setAuthError('That username is already taken. Try another.');
-    }
+    const snap = await getDoc(doc(db, 'usernames', raw));
+    if (snap.exists()) { el.textContent = 'Username taken'; el.classList.add('bad'); }
+    else { el.textContent = 'Username available'; el.classList.add('ok'); }
+  } catch { /* offline — will be validated again at submit */ }
+}
+
+/* ── Login ─────────────────────────────────────────────────────────── */
+async function onLogin(e) {
+  e.preventDefault();
+  clearMsg('#loginMsg');
+  const email = $('#loginEmail').value.trim();
+  const password = $('#loginPassword').value;
+  if (!email || !password) return showMsg('#loginMsg', 'Please fill in both fields.');
+  const btn = $('#loginBtn');
+  try {
+    busy(btn, true, 'Signing in…');
+    await setPersistence(auth, $('#rememberMe').checked
+      ? browserLocalPersistence
+      : browserSessionPersistence);
+    await signInWithEmailAndPassword(auth, email, password);
+    /* app.js reacts to the auth state change */
+  } catch (err) {
+    busy(btn, false);
+    showMsg('#loginMsg', authErrorMessage(err?.code));
+  }
+}
+
+/* ── Google ────────────────────────────────────────────────────────── */
+async function onGoogle() {
+  clearMsg('#loginMsg');
+  const btn = $('#googleBtn');
+  try {
+    busy(btn, true, 'Opening Google…');
+    await setPersistence(auth, $('#rememberMe').checked
+      ? browserLocalPersistence
+      : browserSessionPersistence);
+    await signInWithPopup(auth, GoogleProvider);
+  } catch (err) {
+    busy(btn, false);
+    showMsg('#loginMsg', authErrorMessage(err?.code));
+  }
+}
+
+/* ── Registration ──────────────────────────────────────────────────── */
+async function onRegister(e) {
+  e.preventDefault();
+  clearMsg('#regMsg');
+  const name = $('#regName').value.trim();
+  const usernameRaw = $('#regUsername').value.trim().toLowerCase();
+  const email = $('#regEmail').value.trim();
+  const p1 = $('#regPassword').value;
+  const p2 = $('#regPassword2').value;
+  const bio = $('#regBio').value.trim();
+  const photoFile = $('#regPhoto').files?.[0] || null;
+
+  if (!name) return showMsg('#regMsg', 'Please enter a display name.');
+  if (!USERNAME_RE.test(usernameRaw)) return showMsg('#regMsg', 'Username must be 3–20 characters (letters, numbers, underscores).');
+  if (!email) return showMsg('#regMsg', 'Please enter an email address.');
+  if (p1.length < 6) return showMsg('#regMsg', 'Password must be at least 6 characters.');
+  if (p1 !== p2) return showMsg('#regMsg', 'Passwords don\'t match.');
+
+  const btn = $('#registerBtn');
+  try {
+    busy(btn, true, 'Creating account…');
+
+    /* Real media upload for the optional profile picture (failure is non-fatal). */
     let photoURL = '';
-    if (pendingAvatar) {
-      const res = await uploadMedia(pendingAvatar, { kind: 'image' });
-      photoURL = sizedUrl(res.url, 256);
+    if (photoFile) {
+      try {
+        const up = await uploadImageFile(photoFile, uid => `avatar_${uid}_${Date.now()}`, p => busy(btn, true, `Uploading photo… ${p}%`));
+        photoURL = up.secure_url;
+      } catch {
+        toast('Profile picture couldn\'t be uploaded right now — you can add one later from your profile.', 'info', 5000);
+      }
     }
-    const cred = await createUserWithEmailAndPassword(fb.auth, email, password);
-    await updateProfile(cred.user, { displayName: name, ...(photoURL ? { photoURL } : {}) });
-    // Atomically reserve the username and create the profile document.
-    await runTransaction(fb.db, async tx => {
-      await reserveUsername(tx, lower, cred.user.uid);
-      tx.set(userRef(cred.user.uid), {
-        uid: cred.user.uid,
-        username,
-        usernameLower: lower,
+
+    /* Create the auth account. */
+    registering = true;
+    const cred = await createUserWithEmailAndPassword(auth, email, p1);
+    const uid = cred.user.uid;
+
+    /* Reserve the username atomically — this fails when the name was taken
+       in the seconds between the availability check and now. */
+    try {
+      await runTxOrFallback(
+        async tx => {
+          const ref = doc(db, 'usernames', usernameRaw);
+          const snap = await tx.get(ref);
+          if (snap.exists()) throw new Error('username-taken');
+          tx.set(ref, { uid, createdAt: serverTimestamp() });
+        },
+        async () => {
+          const snap = await getDoc(doc(db, 'usernames', usernameRaw));
+          if (snap.exists()) throw new Error('username-taken');
+          await setDoc(doc(db, 'usernames', usernameRaw), { uid, createdAt: serverTimestamp() });
+        }
+      );
+    } catch (err) {
+      if (err.message === 'username-taken') {
+        registering = false;
+        await cred.user.delete();
+        busy(btn, false);
+        return showMsg('#regMsg', 'That username was just taken — please pick another one.');
+      }
+      throw err;
+    }
+
+    const profilePatch = { displayName: name };
+    if (photoURL) profilePatch.photoURL = photoURL;
+    await updateProfile(cred.user, profilePatch);
+
+    const [c1, c2] = ['#31B875', '#168B50'];
+    try {
+      await setDoc(doc(db, 'users', uid), {
+        uid,
+        username: usernameRaw,
+        usernameLower: usernameRaw,
         displayName: name,
-        photoURL,
         bio: bio || '',
+        photoURL: photoURL || '',
+        online: true,
         createdAt: serverTimestamp(),
         lastSeen: serverTimestamp(),
-        online: true,
-        settings: { ...DEFAULT_SETTINGS },
+        settings: {
+          requireFriendApproval: true,
+          requireGroupApproval: true,
+          showOnline: true,
+          showLastSeen: true,
+          readReceipts: true,
+          profileVisibility: 'everyone',
+        },
       });
-    });
-    hideBanners();
-    // Enter the app right away — don't depend on the observer racing the
-    // just-committed profile transaction.
-    await finalizeSignIn(cred.user);
+    } catch (e) { console.warn('profile doc', e); }
+    try {
+      await setDoc(doc(db, 'userSettings', uid), {
+        theme: 'auto',
+        notif: { push: true, sound: true, messages: true, groups: true, friendRequests: true, previews: true },
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+    } catch (e) { console.warn('settings doc', e); }
+    registering = false;
+
+    /* app.js takes over once the auth state change fires. */
   } catch (err) {
-    if (err.code === 'username-taken') {
-      setAuthError('That username is already taken. Try another.');
-      const user = fb.auth.currentUser;
-      if (user) await deleteUser(user).catch(() => {});
-    } else if (err.code === 'auth/email-already-in-use') {
-      setAuthError('An account with this email already exists. Sign in instead.');
-    } else {
-      // Firestore failures (rules, indexes, network) deserve honest messages —
-      // friendlyAuthError alone reduces them to "Something went wrong".
-      setAuthError(friendlyDbError(err));
-      // The auth account may exist without a profile — sign out so the
-      // next attempt starts clean instead of hanging in a half-created state.
-      if (fb.auth.currentUser) await signOut(fb.auth).catch(() => {});
-    }
-  } finally {
     registering = false;
     busy(btn, false);
-  }
-}
-
-async function doLogin(e) {
-  e.preventDefault();
-  hideBanners();
-  const email = qs('#loginEmail').value.trim();
-  const password = qs('#loginPassword').value;
-  if (!email || !password) return setAuthError('Please enter your email and password.');
-  const btn = qs('#loginBtn');
-  busy(btn, true);
-  try {
-    await import('./firebase.js').then(async ({ setPersistenceFor }) => {
-      await setPersistenceFor(qs('#rememberMe').checked);
-    });
-    await signInWithEmailAndPassword(fb.auth, email, password);
-    hideBanners();
-  } catch (err) {
-    setAuthError(friendlyAuthError(err));
-  } finally { busy(btn, false); }
-}
-
-async function doGoogle() {
-  hideBanners();
-  const btn = qs('#googleBtn');
-  btn.disabled = true;
-  try {
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
-    // Redirect instead of popup — COOP headers on many static hosts break
-    // the popup's window.closed polling, so the sign-in never completes.
-    await signInWithRedirect(fb.auth, provider);
-  } catch (err) {
-    setAuthError(friendlyAuthError(err));
-    btn.disabled = false;
-  }
-}
-
-async function doReset(e) {
-  e.preventDefault();
-  hideBanners();
-  const email = qs('#resetEmail').value.trim();
-  if (!/^\S+@\S+\.\S+$/.test(email)) return setAuthError('Please enter a valid email address.');
-  const btn = qs('#resetBtn');
-  busy(btn, true);
-  try {
-    await sendPasswordResetEmail(fb.auth, email);
-    setMode('login');
-    setAuthSuccess(`If an account exists for ${email}, a reset link is on its way. Check your inbox.`);
-  } catch (err) {
-    setAuthError(friendlyAuthError(err));
-  } finally { busy(btn, false); }
-}
-
-// Completing a Google account: ask for a unique username before entering the app.
-function completeProfileSetup(user) {
-  const nameInput = el('input', { class: 'input', placeholder: 'Display name', value: user.displayName || '' });
-  const unameInput = el('input', { class: 'input', placeholder: 'Choose a unique username' });
-  const hint = el('div', { class: 'f-hint' });
-  const bioInput = el('input', { class: 'input', placeholder: 'Short bio (optional)' });
-  const err = el('div', { class: 'auth-error hidden' });
-  const form = el('div', { class: 'auth-form' },
-    el('p', { text: 'Almost there — pick a username so friends can find you.' }),
-    nameInput, unameInput, hint, bioInput, err,
-  );
-  let checking = 0;
-  unameInput.addEventListener('input', async () => {
-    const v = unameInput.value.trim();
-    hint.textContent = '';
-    hint.className = 'f-hint';
-    if (!USERNAME_RE.test(v)) { hint.textContent = '3–20 letters, numbers, dots or underscores'; return; }
-    const id = ++checking;
-    let ok = false;
-    try { ok = await isUsernameAvailable(v.toLowerCase()); } catch { /* hint stays neutral */ }
-    if (id !== checking) return;
-    hint.textContent = ok ? 'Available ✓' : 'Already taken';
-    hint.className = `f-hint ${ok ? 'ok' : 'bad'}`;
-  });
-  const { close } = openSetupModal(form, async () => {
-    const name = nameInput.value.trim() || user.displayName || user.email.split('@')[0];
-    const username = unameInput.value.trim();
-    try {
-      if (!USERNAME_RE.test(username)) throw new Error('Please choose a valid username.');
-      await runTransaction(fb.db, async tx => {
-        await reserveUsername(tx, username.toLowerCase(), user.uid);
-        tx.set(userRef(user.uid), {
-          uid: user.uid, username, usernameLower: username.toLowerCase(),
-          displayName: name, photoURL: user.photoURL || '', bio: bioInput.value.trim(),
-          createdAt: serverTimestamp(), lastSeen: serverTimestamp(), online: true,
-          settings: { ...DEFAULT_SETTINGS },
-        });
-      });
-      close();
-      // The profile now exists — enter the app deterministically (the
-      // auth-state observer will not re-fire for this session).
-      await finalizeSignIn(user);
-    } catch (e2) {
-      err.textContent = e2.code === 'username-taken' ? 'That username is already taken.' : friendlyDbError(e2);
-      err.classList.remove('hidden');
+    if (err.message === 'username-taken') {
+      try { await cred.user.delete(); } catch { /* already gone */ }
+      return showMsg('#regMsg', 'That username was just taken — please pick another one.');
     }
-  });
-}
-function openSetupModal(body, onSave) {
-  const { close } = openModal({
-    title: 'Set up your profile', icon: 'user-plus', body,
-    actions: [
-      { label: 'Cancel', class: 'btn-ghost', onClick: async (c) => { await signOut(fb.auth); c(); } },
-      { label: 'Save', class: 'btn-small', id: 'setupSave', onClick: (c) => onSave(c) },
-    ],
-  });
-  return { close };
+    showMsg('#regMsg', authErrorMessage(err?.code));
+  }
 }
 
-export async function logout() {
-  const { stopPresence, stopAllListeners } = await import('./database.js');
-  stopPresence();
-  stopAllListeners();
-  await signOut(fb.auth);
+/* ── Password reset ────────────────────────────────────────────────── */
+async function onReset(e) {
+  e.preventDefault();
+  clearMsg('#resetMsg');
+  const email = $('#resetEmail').value.trim();
+  if (!email) return showMsg('#resetMsg', 'Please enter your email address.');
+  const btn = $('#resetBtn');
+  try {
+    busy(btn, true, 'Sending…');
+    await sendPasswordResetEmail(auth, email);
+    busy(btn, false);
+    showMsg('#resetMsg', 'Reset link sent — check your inbox (and spam folder).', 'ok');
+  } catch (err) {
+    busy(btn, false);
+    if (err?.code === 'auth/user-not-found') {
+      showMsg('#resetMsg', 'If an account exists for that email, a reset link has been sent.', 'ok');
+    } else {
+      showMsg('#resetMsg', authErrorMessage(err?.code));
+    }
+  }
 }
 
-// ---------- wire auth view events ----------
-export function initAuthUI() {
-  hydrateIcons();
-  qs('#loginForm').addEventListener('submit', doLogin);
-  qs('#registerForm').addEventListener('submit', doRegister);
-  qs('#resetForm').addEventListener('submit', doReset);
-  qs('#googleBtn').addEventListener('click', doGoogle);
-  qs('#ctaSignin').addEventListener('click', () => showAuthView('login'));
-  qs('#ctaRegister').addEventListener('click', () => showAuthView('register'));
-  qs('#authBack').addEventListener('click', showLandingView);
-  qs('#switchAuthBtn').addEventListener('click', () => setMode(qs('#loginForm').classList.contains('hidden') ? 'login' : 'register'));
-  qs('#forgotLink').addEventListener('click', () => setMode('reset'));
-  qs('#resetBack').addEventListener('click', () => setMode('login'));
-  qsa('.f-eye').forEach(btn => btn.addEventListener('click', () => {
-    const input = qs(`#${btn.dataset.eye}`);
-    input.type = input.type === 'password' ? 'text' : 'password';
-  }));
-
-  // Username live availability
-  let check = 0;
-  qs('#regUsername').addEventListener('input', async (e) => {
-    const hint = qs('#usernameHint');
-    const v = e.target.value.trim();
-    hint.textContent = '';
-    hint.className = 'f-hint';
-    if (!v) return;
-    if (!USERNAME_RE.test(v)) { hint.textContent = '3–20 letters, numbers, dots or underscores'; return; }
-    const id = ++check;
-    try {
-      const ok = await isUsernameAvailable(v.toLowerCase());
-      if (id !== check) return;
-      hint.textContent = ok ? 'Available ✓' : 'Already taken';
-      hint.className = `f-hint ${ok ? 'ok' : 'bad'}`;
-    } catch { /* offline */ }
-  });
-
-  // Optional registration avatar
-  qs('#regAvatarBtn').addEventListener('click', async () => {
-    const file = await pickFile('image/*');
-    if (!file) return;
-    try {
-      pendingAvatar = file;
-      const img = qs('#regAvatarImg');
-      img.src = URL.createObjectURL(file);
-      img.classList.remove('hidden');
-      qs('#regAvatarIcon').classList.add('hidden');
-    } catch { /* ignore */ }
-  });
-}
+/* Used by settings.js for account deletion re-auth. */
+export { updateProfile };

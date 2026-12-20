@@ -1,1018 +1,1026 @@
-// GeeChat — conversation workspace: real-time messages, composer, receipts,
-// reactions, replies, edits, forwarding, media, voice notes, search.
+/* GeeChat — chat.js
+   Conversation workspace: message list, composer, typing indicators,
+   delivery/read receipts, replies, reactions, edit/delete, search,
+   media, voice messages, GIFs, polls, quizzes, offline outbox. */
+
 import {
-  store, subscribeMessages, markConversationRead, setTyping, subscribeTyping,
-  sendMessage, reactToMessage, editMessage, deleteMessage, subscribePoll, subscribeQuiz,
-  tsVal, subscribeUser, blockUser, unblockUser, removeFriend, reportContent,
+  doc, getDoc, onSnapshot, db,
+  collection, getDocs, query, orderBy, limit, startAfter,
+} from './firebase.js';
+import { state, bus } from './store.js';
+import {
+  sendMessage, sendDmFirstMessage, markConvRead, markConvDelivered, setTyping,
+  editMessage, deleteMessageForEveryone, deleteMessageForMe, toggleReaction,
+  watchMessages, watchUser, watchMyDms, isBlocked, createPoll, createQuiz,
+  isRecentlyActive,
 } from './database.js';
 import {
-  el, qs, icon, avatarEl, fmtTime, fmtDay, fmtSize, fmtDuration, linkify,
-  openEmojiPicker, openMenu, openModal, confirmDialog, toast, closePickers, hydrateIcons,
+  uploadAny, cancelUpload, detectKind, pickFile, startRecording, stopRecording,
+  gifTrending, gifSearch, gifRecents, pushGifRecent, gifConfigured, imgThumb,
+} from './media.js';
+import { openQuizRunner } from './quizzes.js';
+import {
+  $, $$, esc, icon, renderIcons, avatarHTML, fmtTime, fmtBytes, fmtClock,
+  listTime, dayLabel, lastSeenLabel, toast, openModal,
+  closeModal, confirmDialog, openLightbox, linkify, emptyState, skeletonList,
+  debounce, throttle, timeAgoShort, contextMenu,
 } from './ui.js';
-import { uploadMedia, pickFile, makeProgressBubble, validateFile, buildVoicePlayer, VoiceRecorder, fluidUrl, sizedUrl } from './media.js';
-import { openGifPicker } from './klipy.js';
-import { renderPollCard, openPollComposer } from './polls.js';
-import { renderQuizCard, openQuizComposer } from './quizzes.js';
-import { openGroupInfoControls } from './groups.js';
+import { buildEmojiPicker } from './emoji.js';
 
-let ctrl = null; // active conversation controller
+let unsubMsgs = null;
+let unsubPeer = null;
+let peerProfile = null;
+let messages = [];
+let convMeta = null;       // live conversation doc (dm/group)
+let convDocUnsub = null;
+let replyTo = null;
+let attachment = null;     // staged upload {file, kind, url?, uploading}
+let recording = null;      // {blob, ms}
+let searchMode = false;
+let searchHits = [];
+let searchIdx = -1;
+let emojiTarget = 'composer';
 
-const HIDDEN_KEY = 'geechat.hiddenMsgs';
-function hiddenIds(convId) {
-  try { return new Set(JSON.parse(localStorage.getItem(`${HIDDEN_KEY}.${convId}`)) || []); } catch { return new Set(); }
+const scrollEl = () => $('#msgScroll');
+const composerEl = () => $('#composerInput');
+
+export function setActiveConversation(conv) {
+  teardownChat();
+  state.activeConv = conv;
+  renderChatShell(conv);
+  if (conv.type === 'dm') bindPeerListener(conv);
+  bindConvDoc(conv);
+  bindMessages(conv);
+  markConvRead(conv.id, conv).catch(() => {});
+  bus.emit('chat:opened', conv);
 }
-function hideLocally(convId, mid) {
-  try {
-    const set = hiddenIds(convId); set.add(mid);
-    localStorage.setItem(`${HIDDEN_KEY}.${convId}`, JSON.stringify([...set]));
-  } catch { /* ignore */ }
+
+export function teardownChat() {
+  unsubMsgs?.(); unsubMsgs = null;
+  unsubPeer?.(); unsubPeer = null;
+  convDocUnsub?.(); convDocUnsub = null;
+  messages = []; olderMessages = []; pendingRows = []; peerProfile = null;
+  replyTo = null; attachment = null; recording = null;
+  searchMode = false; searchHits = []; searchIdx = -1;
 }
 
-// ---------- open / close ----------
-export async function openConversation(convId) {
-  if (ctrl?.convId === convId) return;
-  await teardown();
-  const conv = store.conversations.get(convId);
+/* ── shell ─────────────────────────────────────────────────────────── */
+export function renderChatShell(conv) {
+  const ws = $('#workspace');
+  ws.classList.add('open', 'deco');
+  const mobileBack = `<button class="icon-btn back-btn" data-back aria-label="Back">${icon('arrow-left')}</button>`;
+  ws.innerHTML = `
+    <div class="chat-head">
+      ${mobileBack}
+      <span data-head-avatar></span>
+      <div class="chat-head-info" data-head-info>
+        <div class="chat-head-name" data-head-name>…</div>
+        <div class="chat-head-sub" data-head-sub></div>
+      </div>
+      <div class="chat-head-actions">
+        <button class="icon-btn" data-act="search" title="Search in conversation">${icon('search')}</button>
+        <button class="icon-btn" data-act="info" title="Conversation info">${icon('info')}</button>
+        <button class="icon-btn" data-act="menu" title="Options">${icon('more-vertical')}</button>
+      </div>
+    </div>
+    <div class="chat-search-bar hidden" data-chat-search>
+      <div class="searchbar">
+        ${icon('search')}
+        <input type="text" placeholder="Search messages…" aria-label="Search in conversation" />
+        <button class="icon-btn clear-btn" style="width:32px;height:32px">${icon('x')}</button>
+      </div>
+      <span class="chat-search-nav" data-search-nav></span>
+      <button class="icon-btn" data-search-close title="Close search">${icon('x')}</button>
+    </div>
+    <div class="msg-scroll scroll-y" id="msgScroll" data-messages></div>
+    <div class="composer-wrap" data-composer></div>`;
+
+  $('[data-back]', ws).onclick = () => {
+    ws.classList.remove('open');
+    state.activeConv = null;
+    teardownChat();
+    window.app?.renderMid();
+  };
+  $('[data-act="search"]', ws).onclick = toggleSearch;
+  $('[data-search-close]', ws).onclick = toggleSearch;
+  $('[data-act="menu"]', ws).onclick = e => convMenu(e);
+  $('[data-act="info"]', ws).onclick = () => window.app?.openConvInfo(state.activeConv);
+  $('[data-head-info]', ws).onclick = () => window.app?.openConvInfo(state.activeConv);
+  $('[data-head-avatar]', ws).onclick = () => window.app?.openConvInfo(state.activeConv);
+
+  renderComposer();
+  renderHead();
+}
+
+function renderHead() {
+  const conv = state.activeConv;
   if (!conv) return;
-  store.activeConvId = convId;
-  ctrl = {
-    convId,
-    msgs: [],
-    unsubMsgs: null, unsubTyping: null,
-    pollSubs: new Map(), quizSubs: new Map(),
-    typingTimer: null, recorder: null, recTimer: null,
-    replyTo: null, editing: null,
-    otherUid: conv.type === 'dm' ? conv.participants.find(p => p !== store.uid) : null,
-    el: {},
-    msgsVersion: new Map(),
-    olderLoader: null,
-    atBottom: true,
-  };
-  document.getElementById('appView').classList.add('chat-open');
-  renderWorkspaceShell(conv);
-  wireComposer();
-  ctrl.unsubMsgs = subscribeMessages(convId, {
-    onReset: () => { ctrl.scrolledUp = false; },
-    onChange: (msgs, helpers) => {
-      ctrl.msgs = msgs.filter(m => !hiddenIds(convId).has(m.id));
-      ctrl.olderLoader = helpers.loadingMore;
+  const ws = $('#workspace');
+  const avSlot = $('[data-head-avatar]', ws);
+  const nameEl = $('[data-head-name]', ws);
+  const subEl = $('[data-head-sub]', ws);
+
+  if (conv.type === 'dm') {
+    const u = peerProfile || { displayName: 'Loading…', username: '' };
+    const uid = otherUid(conv);
+    const showOnline = u.settings?.showOnline !== false;
+    const online = u.online && isRecentlyActive(u) && showOnline;
+    const privacyOK = (u.settings?.showLastSeen !== false) || showOnline;
+    avSlot.innerHTML = avatarHTML(u, '', online);
+    nameEl.textContent = u.displayName || 'Unknown';
+    subEl.innerHTML = state.me && state.me.settings?.showOnline !== false
+      ? (online ? `<span style="color:var(--primary);font-weight:600">Online</span>`
+        : privacyOK ? esc(lastSeenLabel(u)) : 'Offline')
+      : '';
+  } else {
+    avSlot.innerHTML = avatarHTML({ displayName: conv.name, photoURL: conv.photoURL, username: conv.name });
+    nameEl.textContent = conv.name || 'Group';
+    const members = conv.members || [];
+    subEl.textContent = `${members.length} member${members.length === 1 ? '' : 's'}`;
+  }
+}
+
+function otherUid(conv) {
+  if (conv.peerUid) return conv.peerUid;
+  return (conv.participants || []).find(p => p !== state.user.uid);
+}
+
+function bindPeerListener(conv) {
+  const uid = otherUid(conv);
+  if (!uid) return;
+  unsubPeer = watchUser(uid, u => {
+    peerProfile = u || { displayName: 'Unknown user', username: '' };
+    renderHead();
+    bus.emit('chat:peer', peerProfile);
+  });
+}
+
+function bindConvDoc(conv) {
+  convDocUnsub = onSnapshot(doc(db, 'conversations', conv.id), s => {
+    if (s.exists()) {
+      convMeta = { id: s.id, ...s.data() };
+      renderHeadSubTyping();
+      bus.emit('chat:convDoc', convMeta);
+    }
+  }, err => { console.warn('conv listener', err); });
+}
+
+function renderHeadSubTyping() {
+  const conv = state.activeConv;
+  if (!conv || !convMeta || conv.type !== 'group') return;
+  const subEl = $('[data-head-sub]');
+  if (!subEl) return;
+  const typingUid = Object.entries(convMeta.typing || {})
+    .find(([uid, exp]) => uid !== state.user.uid && exp > Date.now())?.[0];
+  const members = convMeta.members || [];
+  subEl.textContent = `${members.length} member${members.length === 1 ? '' : 's'}`;
+  if (typingUid) {
+    const name = messages.find(m => m.senderId === typingUid)?.senderName;
+    subEl.innerHTML = `<span class="typing-dot">Typing…</span>`;
+  }
+}
+
+/* ── messages ──────────────────────────────────────────────────────── */
+function bindMessages(conv) {
+  const slot = $('[data-messages]');
+  slot.innerHTML = skeletonList(5);
+  const sub = watchMessages(conv.id, (msgs, meta) => {
+    const prevLen = messages.length;
+    const prevLast = messages[messages.length - 1];
+    messages = msgs;
+    oldestDocSnap = meta.oldest;
+    hasMoreMessages = meta.hasMore;
+    renderMessages();
+    const s = scrollEl();
+    if (!s) return;
+    const last = messages[messages.length - 1];
+    const grew = messages.length > prevLen || (last && prevLast && last.id !== prevLast.id);
+    if (meta.first) {
+      s.scrollTop = s.scrollHeight;
+      /* everything we just received counts as delivered to this device */
+      markConvDelivered(conv.id).catch(() => {});
+    } else if (grew && (last?.senderId === state.user.uid || nearBottom(s))) {
+      s.scrollTop = s.scrollHeight;
+    }
+  }, 30);
+  unsubMsgs = sub.un;
+}
+let oldestDocSnap = null;
+let olderMessages = [];
+let pendingRows = [];
+async function loadEarlier() {
+  const conv = state.activeConv;
+  if (!conv || !oldestDocSnap) return;
+  try {
+    const q = query(collection(db, 'conversations', conv.id, 'messages'),
+      orderBy('createdAt', 'desc'), limit(30), startAfter(oldestDocSnap));
+    const s = await getDocs(q);
+    const older = s.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
+    if (older.length) {
+      olderMessages = [...older, ...olderMessages];
+      oldestDocSnap = s.docs[s.docs.length - 1];
+      hasMoreMessages = s.docs.length === 30;
       renderMessages();
-      markReadQuietly();
-    },
-  });
-  ctrl.unsubTyping = subscribeTyping(convId, users => {
-    ctrl.typingUsers = users;
-    updateTypingUI();
-  });
-  document.getElementById('appView').dispatchEvent(new CustomEvent('conv-opened', { detail: convId }));
-  subscribeUser(store.uid, () => { /* self settings may have changed */ });
-  if (ctrl.otherUid) subscribeUser(ctrl.otherUid, u => { if (!u) return; ctrl.other = u; updateHeader(); });
-  updateHeader();
-}
-
-export async function teardown() {
-  if (!ctrl) return;
-  ctrl.unsubMsgs?.(); ctrl.unsubTyping?.();
-  for (const u of ctrl.pollSubs.values()) u();
-  for (const u of ctrl.quizSubs.values()) u();
-  clearInterval(ctrl.recTimer);
-  if (ctrl.recorder) await ctrl.recorder.stop(true).catch(() => {});
-  clearTimeout(ctrl.typingTimer);
-  setTyping(ctrl.convId, false).catch(() => {});
-  ctrl.pollSubs.clear(); ctrl.quizSubs.clear();
-  store.activeConvId = null;
-  ctrl = null;
-}
-
-function markReadQuietly() {
-  if (!ctrl) return;
-  markConversationRead(ctrl.convId, ctrl.msgs).catch(() => {});
-  document.getElementById('appView').dispatchEvent(new CustomEvent('conv-read', { detail: ctrl.convId }));
-}
-
-// ---------- shell ----------
-function renderWorkspaceShell(conv) {
-  const ws = qs('#wsContent');
-  ws.innerHTML = '';
-  const isDm = conv.type === 'dm';
-  ctrl.el = {};
-
-  ctrl.el.head = el('div', { class: 'ws-head' },
-    el('button', { class: 'icon-btn plain back-btn', 'aria-label': 'Back', onclick: () => closeConversation() }, icon('chevron-left')),
-    el('div', { class: 'head-av' }),
-    el('div', { class: 'conv-mid' }, el('div', { class: 'conv-name', text: convTitle(conv) }), el('div', { class: 'conv-sub' })),
-    el('div', { class: 'ws-btns' },
-      el('button', { class: 'icon-btn plain', title: 'Search in conversation', onclick: () => toggleSearch() }, icon('search')),
-      el('button', { class: 'icon-btn plain', title: 'Details', onclick: () => toggleInfo() }, icon('info')),
-      el('button', { class: 'icon-btn plain', title: 'Options', onclick: (e) => conversationMenu(e) }, icon('ellipsis-vertical')),
-    ),
-  );
-  ctrl.el.scroll = el('div', { class: 'msg-scroll scroll-y' });
-  ctrl.el.scroll.addEventListener('scroll', () => {
-    const s = ctrl.el.scroll;
-    ctrl.atBottom = s.scrollTop + s.clientHeight > s.scrollHeight - 90;
-    if (s.scrollTop < 60 && ctrl.olderLoader && !ctrl.loadingOlder) {
-      ctrl.loadingOlder = true;
-      store.messageLimit += 40;
-      ctrl.unsubMsgs?.();
-      const convId = ctrl.convId;
-      ctrl.unsubMsgs = subscribeMessages(convId, {
-        onChange: (msgs, helpers) => {
-          ctrl.msgs = msgs.filter(m => !hiddenIds(convId).has(m.id));
-          ctrl.olderLoader = helpers.loadingMore;
-          renderMessages(true);
-        },
-      });
-      setTimeout(() => { ctrl.loadingOlder = false; }, 400);
+    } else {
+      hasMoreMessages = false;
+      renderMessages();
     }
-  });
-  ctrl.el.searchPanel = el('div', { class: 'search-results hidden' });
-  ctrl.el.info = el('div', { class: 'info-drawer' });
-  ctrl.el.composer = buildComposer(conv);
-
-  ws.append(ctrl.el.head, ctrl.el.scroll, ctrl.el.composer, ctrl.el.searchPanel, ctrl.el.info);
-  hydrateIcons(ws);
+  } catch (e) { toast(e.message, 'error'); }
 }
+function nearBottom(s) { return s.scrollHeight - s.scrollTop - s.clientHeight < 160; }
 
-function convTitle(conv) {
-  if (conv.type === 'group') return conv.group?.name || 'Group';
-  const other = store.users.get(conv.participants.find(p => p !== store.uid));
-  return other?.displayName || other?.username || 'Conversation';
-}
+let msgClickHandlersBound = false;
+function renderMessages() {
+  const slot = $('[data-messages]');
+  if (!slot) return;
+  const conv = state.activeConv;
+  const blockedPeer = conv.type === 'dm' && isBlocked(otherUid(conv));
+  const all = [...olderMessages, ...pendingRows, ...messages];
 
-function updateHeader() {
-  if (!ctrl) return;
-  const conv = store.conversations.get(ctrl.convId);
-  const avHost = ctrl.el.head.querySelector('.head-av');
-  avHost.innerHTML = '';
-  const presence = ctrl.otherUid && ctrl.other?.online && ctrl.other?.settings?.showOnline !== false;
-  if (conv.type === 'group') {
-    const av = conv.group?.photoURL ? avatarEl({ displayName: conv.group.name, photoURL: conv.group.photoURL }, 42) : avatarEl({ displayName: conv.group?.name || 'G' }, 42);
-    avHost.append(av);
-  } else if (ctrl.other) {
-    avHost.append(avatarEl(ctrl.other, 42, { presence }));
-  }
-  const sub = ctrl.el.head.querySelector('.conv-sub');
-  sub.className = 'conv-sub';
-  if (ctrl.typingUsers?.length) {
-    sub.classList.add('typing');
-    sub.textContent = conv.type === 'group' ? `${ctrl.typingUsers.map(u => u.name.split(' ')[0]).join(', ')} typing…` : 'Typing…';
+  if (!all.length) {
+    const peer = conv.type === 'dm' ? (peerProfile || { displayName: 'this person' }) : null;
+    slot.innerHTML = emptyState({
+      iconName: 'message-circle',
+      title: 'No messages yet',
+      text: conv.type === 'dm'
+        ? `Say hello to ${peer?.displayName || 'them'} — your messages are private and delivered in real time.`
+        : 'Start the conversation! Share an update, a poll or a quiz with the group.',
+    });
     return;
   }
-  if (conv.type === 'group') {
-    const n = (conv.participants || []).length;
-    const names = (conv.participants || []).slice(0, 3)
-      .filter(p => p !== store.uid)
-      .map(p => (store.users.get(p)?.displayName || '').split(' ')[0]);
-    sub.textContent = `${n} members${names.length ? ' · ' + names.join(', ') + (n > 4 ? ` +${n - 4}` : '') : ' · just you'}`;
-  } else if (ctrl.other) {
-    if (presence) sub.textContent = 'Online';
-    else if (ctrl.other.settings?.showLastSeen !== false) {
-      const last = tsVal(ctrl.other.lastSeen);
-      sub.textContent = last ? `Last seen ${fmtDay(ctrl.other.lastSeen).toLowerCase()} at ${fmtTime(ctrl.other.lastSeen)}` : 'Offline';
-    } else sub.textContent = 'Offline';
+
+  let html = '';
+  if (hasMoreMessages) {
+    html += `<button class="btn btn-secondary btn-sm load-earlier" data-load-earlier>Load earlier messages</button>`;
   }
-}
-
-function conversationMenu(e) {
-  const conv = store.conversations.get(ctrl.convId);
-  const items = [
-    { label: 'Search messages', icon: 'search', onClick: () => toggleSearch() },
-    { label: 'Conversation details', icon: 'info', onClick: () => toggleInfo() },
-    { sep: true },
-  ];
-  if (conv.type === 'dm' && ctrl.otherUid) {
-    const other = ctrl.other || store.users.get(ctrl.otherUid);
-    items.push(
-      store.blocks.has(ctrl.otherUid)
-        ? { label: 'Unblock user', icon: 'shield-check', onClick: async () => { await unblockUser(ctrl.otherUid); toast('Unblocked', `${other?.displayName || 'User'} can message you again.`); } }
-        : { label: 'Block user', icon: 'ban', onClick: async () => {
-            if (await confirmDialog('Block user?', `You won't receive messages or requests from ${other?.displayName || 'them'} anymore.`)) {
-              await blockUser(ctrl.otherUid); toast('User blocked', 'You can undo this from their profile.');
-            }
-          } },
-      { label: 'Report conversation', icon: 'flag', onClick: () => reportDialog(conv, null) },
-      { sep: true },
-      store.friends.has(ctrl.otherUid)
-        ? { label: 'Remove friend', icon: 'user-x', danger: true, onClick: async () => {
-            if (await confirmDialog('Remove friend?', 'They will no longer appear in your friends list.')) {
-              await removeFriend(ctrl.otherUid); toast('Friend removed');
-            }
-          } }
-        : null,
-    );
-  }
-  if (conv.type === 'group') {
-    const myRole = conv.members?.[store.uid]?.role;
-    items.push({ label: 'Group settings', icon: 'settings', onClick: () => toggleInfo() });
-    if (myRole !== 'owner' || Object.keys(conv.members || {}).length === 1) {
-      items.push({ sep: true }, { label: 'Leave group', icon: 'log-out', danger: true, onClick: async () => {
-        if (await confirmDialog('Leave group?', 'You will stop receiving messages from this group.')) {
-          const { leaveGroup } = await import('./database.js');
-          await leaveGroup(ctrl.convId);
-          closeConversation();
-          document.getElementById('appView').dispatchEvent(new CustomEvent('conv-left', { detail: ctrl.convId }));
-        }
-      } });
-    }
-  }
-  const r = e.currentTarget.getBoundingClientRect();
-  openMenu(items.filter(Boolean), r.left - 140, r.bottom + 6);
-}
-
-export function closeConversation() {
-  teardown();
-  document.getElementById('appView').classList.remove('chat-open');
-  qs('#wsContent').innerHTML = '';
-  document.getElementById('appView').dispatchEvent(new CustomEvent('conv-closed'));
-}
-
-// ---------- info drawer ----------
-function toggleInfo() { ctrl.el.info.classList.toggle('open'); if (ctrl.el.info.classList.contains('open')) renderInfo(); }
-async function renderInfo() {
-  const conv = store.conversations.get(ctrl.convId);
-  const box = ctrl.el.info;
-  box.innerHTML = '';
-  box.append(el('div', { class: 'info-head' },
-    el('b', { text: conv.type === 'group' ? 'Group details' : 'Contact details' }),
-    el('button', { class: 'icon-btn plain', 'aria-label': 'Close', onclick: () => box.classList.remove('open') }, icon('x')),
-  ));
-  const body = el('div', { class: 'info-body scroll-y' });
-  box.append(body);
-
-  if (conv.type === 'dm' && ctrl.otherUid) {
-    const other = ctrl.other || store.users.get(ctrl.otherUid);
-    body.append(
-      el('div', { class: 'info-center' },
-        avatarEl(other, 96),
-        el('h3', { text: other?.displayName || 'User' }),
-        el('div', { class: 'uname', text: `@${other?.username || ''}` }),
-        other?.bio ? el('div', { class: 'bio', text: other.bio }) : null,
-      ),
-      el('div', { class: 'info-rows' },
-        infoRow('clock', 'Member since', other?.createdAt ? fmtDay(other.createdAt) : '—'),
-        infoRow('message-circle', 'Messaging', store.blocks.has(ctrl.otherUid) ? 'Blocked' : 'Active'),
-      ),
-      el('div', { class: 'mini-title', text: 'Actions' }),
-      actionList([
-        { label: store.blocks.has(ctrl.otherUid) ? 'Unblock user' : 'Block user', icon: 'ban', onClick: async () => {
-          if (!store.blocks.has(ctrl.otherUid)) {
-            if (await confirmDialog('Block user?', `You won't receive messages or requests from ${other?.displayName || 'them'} anymore.`)) {
-              await blockUser(ctrl.otherUid); toast('User blocked'); renderInfo();
-            }
-          } else { await unblockUser(ctrl.otherUid); toast('Unblocked'); renderInfo(); }
-        } },
-        { label: 'Report user', icon: 'flag', onClick: () => reportDialog(conv, other) },
-        store.friends.has(ctrl.otherUid) ? { label: 'Remove friend', icon: 'user-x', danger: true, onClick: async () => {
-          if (await confirmDialog('Remove friend?', 'They will no longer appear in your friends list.')) {
-            await removeFriend(ctrl.otherUid); toast('Friend removed');
-          }
-        } } : null,
-      ]),
-    );
-  } else {
-    const g = conv.group || {};
-    const myRole = conv.members?.[store.uid]?.role || 'member';
-    const isAdmin = myRole === 'admin' || myRole === 'owner';
-    body.append(
-      el('div', { class: 'info-center' },
-        g.photoURL ? avatarEl({ displayName: g.name, photoURL: g.photoURL }, 96) : avatarEl({ displayName: g.name || 'G' }, 96),
-        el('h3', { text: g.name || 'Group' }),
-        g.description ? el('div', { class: 'bio', text: g.description }) : null,
-        el('div', { class: 'pill-tag', text: `${(conv.participants || []).length} members` }),
-        el('div', { class: 'pill-tag gray', text: g.privacy === 'public' ? 'Public · discoverable' : 'Private' }),
-      ),
-      el('div', { class: 'mini-title', text: 'Members' }),
-    );
-    const list = el('div', { class: 'info-rows' });
-    body.append(list);
-    for (const uid of conv.participants || []) {
-      subscribeUser(uid, (u) => {
-        const m = conv.members?.[uid];
-        const row = el('div', { class: 'member-row' },
-          avatarEl(u, 34, { round: true }),
-          el('div', { class: 'mr-mid' },
-            el('b', { text: uid === store.uid ? `${u?.displayName || 'You'} (you)` : u?.displayName || 'User' }),
-            el('small', { text: `@${u?.username || ''}` }),
-          ),
-          m?.role !== 'member' ? el('span', { class: 'role-tag', text: m.role === 'owner' ? 'Owner' : 'Admin' }) : null,
-        );
-        const actions = el('div', { class: 'row-actions' });
-        if (isAdmin && uid !== store.uid && uid !== g.ownerId) {
-          actions.append(
-            el('button', { class: 'icon-btn', title: m?.role === 'admin' ? 'Demote to member' : 'Promote to admin', onclick: async () => {
-              await import('./database.js').then(({ setGroupMemberRole }) => setGroupMemberRole(ctrl.convId, uid, m?.role === 'admin' ? 'member' : 'admin'));
-              toast(m?.role === 'admin' ? 'Admin demoted' : 'Promoted to admin');
-            } }, icon(m?.role === 'admin' ? 'user' : 'shield-check')),
-            el('button', { class: 'icon-btn danger', title: 'Remove from group', onclick: async () => {
-              if (await confirmDialog('Remove member?', `${u?.displayName || 'This member'} will lose access to the group.`)) {
-                const { removeGroupMember } = await import('./database.js');
-                await removeGroupMember(ctrl.convId, uid);
-              }
-            } }, icon('user-x')),
-          );
-        }
-        row.append(actions);
-        const existing = [...list.querySelectorAll('.member-row')].find(r => r.dataset.uid === uid);
-        if (existing) existing.replaceWith(row); else list.append(row);
-        row.dataset.uid = uid;
-      });
-    }
-    if (isAdmin) {
-      body.append(el('div', { class: 'mini-title', text: 'Admin tools' }));
-      body.append(openGroupInfoControls(ctrl.convId, { onEditInfo: renderInfo, onOpenInfo: () => { renderInfo(); } }));
-    } else {
-      body.append(actionList([{ label: 'Leave group', icon: 'log-out', danger: true, onClick: async () => {
-        if (await confirmDialog('Leave group?', 'You will stop receiving messages from this group.')) {
-          const { leaveGroup } = await import('./database.js');
-          await leaveGroup(ctrl.convId);
-          closeConversation();
-          document.getElementById('appView').dispatchEvent(new CustomEvent('conv-left', { detail: ctrl.convId }));
-        }
-      } }]));
-    }
-  }
-  hydrateIcons(body);
-}
-
-function infoRow(ic, label, value) {
-  return el('div', { class: 'info-row' }, icon(ic), el('span', { text: label }), el('span', { class: 'ir-val', text: value }));
-}
-function actionList(items) {
-  const wrap = el('div', { class: 'info-rows' });
-  for (const it of items.filter(Boolean)) {
-    wrap.append(el('button', { class: `set-row${it.danger ? ' danger' : ''}`, onclick: it.onClick },
-      icon(it.icon), el('span', { class: 'sr-mid' }, el('b', { text: it.label }))));
-  }
-  return wrap;
-}
-
-// ---------- search in conversation ----------
-function toggleSearch() {
-  const panel = ctrl.el.searchPanel;
-  if (!panel.classList.contains('hidden')) { panel.classList.add('hidden'); return; }
-  panel.classList.remove('hidden');
-  panel.innerHTML = '';
-  const input = el('input', { type: 'search', placeholder: 'Search this conversation…' });
-  const list = el('div', { class: 'sr-list scroll-y' });
-  const doSearch = () => {
-    const q = input.value.trim().toLowerCase();
-    list.innerHTML = '';
-    if (!q) return;
-    const matches = ctrl.msgs.filter(m => !m.deleted && (m.text || '').toLowerCase().includes(q)
-      || (m.media?.name || '').toLowerCase().includes(q) || (m.gif?.title || '').toLowerCase().includes(q));
-    if (!matches.length) { list.append(el('div', { class: 'pk-empty', text: 'No matching messages.' })); return; }
-    for (const m of matches) {
-      const sender = store.users.get(m.senderId);
-      const text = m.text || m.media?.name || m.gif?.title || messagePreview(m);
-      const idx = text.toLowerCase().indexOf(q);
-      const item = el('div', { class: 'sr-item' },
-        el('b', { text: `${m.senderId === store.uid ? 'You' : sender?.displayName || 'User'} · ${fmtDay(m.createdAt)} ${fmtTime(m.createdAt)}` }),
-        el('p'),
-      );
-      const p = item.querySelector('p');
-      if (idx >= 0) {
-        p.append(text.slice(Math.max(0, idx - 40), idx).slice(-40));
-        p.append(el('mark', { text: text.slice(idx, idx + q.length) }));
-        p.append(text.slice(idx + q.length, idx + q.length + 60));
-      } else p.textContent = text.slice(0, 100);
-      item.addEventListener('click', () => {
-        panel.classList.add('hidden');
-        const node = ctrl.el.scroll.querySelector(`[data-mid="${m.id}"]`);
-        if (node) {
-          node.scrollIntoView({ block: 'center' });
-          node.animate([{ boxShadow: '0 0 0 3px var(--pale-2)' }, { boxShadow: 'none' }], { duration: 1600 });
-        } else toast('Older message', 'Scroll up to load more history, then search again.');
-      });
-      list.append(item);
-    }
-  };
-  input.addEventListener('input', doSearch);
-  panel.append(el('div', { class: 'sr-head' }, icon('search'), input,
-    el('button', { class: 'icon-btn plain', 'aria-label': 'Close search', onclick: () => panel.classList.add('hidden') }, icon('x'))), list);
-  setTimeout(() => input.focus(), 30);
-}
-
-function messagePreview(m) {
-  switch (m.type) {
-    case 'image': return 'Photo';
-    case 'video': return 'Video';
-    case 'voice': case 'audio': return 'Voice message';
-    case 'file': return m.media?.name || 'File';
-    case 'gif': return 'GIF';
-    case 'poll': return 'Poll';
-    case 'quiz': return 'Quiz';
-    case 'system': return m.text;
-    default: return m.text;
-  }
-}
-
-// ---------- rendering ----------
-function renderMessages(force = false) {
-  if (!ctrl) return;
-  const scroll = ctrl.el.scroll;
-  const keepBottom = ctrl.atBottom;
-  const prevHeight = scroll.scrollHeight;
-  const prevTop = scroll.scrollTop;
-
-  // Reconcile existing day separators
-  scroll.querySelectorAll('.day-sep').forEach(n => n.remove());
-
-  let lastDay = null;
-  let lastSender = null;
-  const frag = document.createDocumentFragment();
-  const tempMsgs = scroll.querySelectorAll('.msg.temp, .msg-sys.temp');
-  const insertBefore = tempMsgs[0] || null;
-
-  for (const m of ctrl.msgs) {
-    const day = m.createdAt ? fmtDay(m.createdAt) : null;
+  let lastDay = '', lastSender = '';
+  all.forEach(m => {
+    if (m.deletedFor?.includes(state.user.uid)) return;
+    const ts = m.createdAt;
+    const day = ts ? dayLabel(ts) : '';
     if (day && day !== lastDay) {
-      frag.append(el('div', { class: 'day-sep', text: day }));
-      lastDay = day;
-      lastSender = null;
+      html += `<div class="day-divider">${esc(day)}</div>`;
+      lastDay = day; lastSender = '';
     }
-    if (m.type === 'system') {
-      frag.append(el('div', { class: 'msg-sys', text: m.text }));
-      lastSender = null;
-      continue;
-    }
-    const showAv = ctrl2IsGroupStreak(m, lastSender);
-    const node = buildMessageNode(m, showAv);
-    frag.append(node);
+    html += renderMessageRow(m, m.senderId !== lastSender);
     lastSender = m.senderId;
-  }
-  if (insertBefore) scroll.insertBefore(frag, insertBefore);
-  else scroll.append(frag);
-  updateTypingUI();
-  if (keepBottom) scroll.scrollTop = scroll.scrollHeight;
-  else scroll.scrollTop = prevTop - (prevHeight - scroll.scrollHeight);
-}
-
-function ctrl2IsGroupStreak(m, lastSender) {
-  const conv = store.conversations.get(ctrl.convId);
-  return conv.type === 'group' && m.senderId !== store.uid && m.senderId !== lastSender;
-}
-
-function msgVersion(m) {
-  return JSON.stringify([m.type, m.text, m.deleted, m.editedAt?.seconds || 0, m.reactions || {}, m.media?.url, m.gif?.url, m.pollId, m.quizId, m.replyTo?.id, m.senderId]);
-}
-
-function buildMessageNode(m, showAv) {
-  const mine = m.senderId === store.uid;
-  const key = m.id;
-  const cached = ctrl.msgsVersion.get(key);
-  const node = cached && cached.el && cached.v === msgVersion(m) ? cached.el : buildBubble(m, mine, showAv);
-  ctrl.msgsVersion.set(key, { el: node, v: msgVersion(m) });
-  node.dataset.mid = m.id;
-  // receipts + reactions refreshed in place
-  updateMeta(m, mine, node);
-  node.classList.toggle('out', mine);
-  node.classList.toggle('in', !mine);
-  return node;
-}
-
-function buildBubble(m, mine, showAv) {
-  const conv = store.conversations.get(ctrl.convId);
-  const body = el('div', { class: 'msg-body' });
-  const wrap = el('div', { class: `msg ${mine ? 'out' : 'in'}${showAv ? ' show-av' : ''}` });
-
-  const sender = store.users.get(m.senderId);
-  if (conv.type === 'group' && !mine) body.append(el('div', { class: 'm-sender', text: sender?.displayName || 'User' }));
-
-  if (m.replyTo) {
-    body.append(el('div', { class: 'm-quote', onclick: () => {
-      const t = ctrl.el.scroll.querySelector(`[data-mid="${m.replyTo.id}"]`);
-      if (t) { t.scrollIntoView({ block: 'center' }); t.animate([{ boxShadow: '0 0 0 3px var(--pale-2)' }, { boxShadow: 'none' }], { duration: 1600 }); }
-    } },
-      el('b', { text: m.replyTo.senderId === store.uid ? 'You' : m.replyTo.senderName || 'User' }),
-      el('span', { text: m.replyTo.text || messagePreview({ type: m.replyTo.type }) || 'Message' }),
-    ));
-  }
-
-  const bubble = el('div', { class: 'bubble' });
-  if (m.deleted) {
-    bubble.classList.add('deleted');
-    bubble.append(el('div', { class: 'm-text', text: 'This message was deleted' }));
-  } else {
-    switch (m.type) {
-      case 'text': {
-        const t = el('div', { class: 'm-text' });
-        t.append(linkify(m.text));
-        bubble.append(t);
-        break;
-      }
-      case 'image': case 'video': {
-        const isVideo = m.type === 'video';
-        const media = el('div', { class: 'm-media' });
-        if (isVideo) {
-          const v = el('video', { src: fluidUrl(m.media.url), controls: true, preload: 'metadata' });
-          media.append(v);
-        } else {
-          const img = el('img', { src: fluidUrl(m.media.url), alt: m.media.name || 'Photo', loading: 'lazy' });
-          img.addEventListener('click', () => openLightbox(m.media.url, true));
-          media.append(img);
-        }
-        if (m.text) media.append(el('div', { class: 'media-cap', text: m.text }));
-        bubble.append(media);
-        break;
-      }
-      case 'gif': {
-        const media = el('div', { class: 'm-media m-gif' });
-        const img = el('img', { src: m.gif.url, alt: m.gif.title || 'GIF', loading: 'lazy' });
-        img.addEventListener('click', () => openLightbox(m.gif.url, true));
-        media.append(img);
-        bubble.append(media);
-        break;
-      }
-      case 'file': {
-        bubble.append(el('a', { class: 'm-doc', href: m.media.url, target: '_blank', rel: 'noopener noreferrer' },
-          el('span', { class: 'doc-ic' }, icon('file-text')),
-          el('span', { class: 'doc-mid' },
-            el('b', { text: m.media.name }), el('small', { text: `${fmtSize(m.media.size)}` })),
-          el('span', { class: 'doc-dl' }, icon('download')),
-        ));
-        if (m.text) bubble.append(el('div', { class: 'm-text', text: m.text }));
-        break;
-      }
-      case 'voice': case 'audio': {
-        bubble.append(buildVoicePlayer(m.media.url, m.media.duration));
-        if (m.text) bubble.append(el('div', { class: 'm-text', text: m.text }));
-        break;
-      }
-      case 'poll': {
-        const card = el('div', { class: 'card-msg' });
-        bubble.append(card);
-        attachPoll(card, m);
-        break;
-      }
-      case 'quiz': {
-        const card = el('div', { class: 'card-msg' });
-        bubble.append(card);
-        attachQuiz(card, m);
-        break;
-      }
-      default:
-        bubble.append(el('div', { class: 'm-text', text: m.text || '' }));
-    }
-  }
-  if (m.editedAt && !m.deleted) bubble.querySelector('.m-text')?.append(el('span', { class: 'm-edited', text: '  (edited)' }));
-
-  body.append(bubble);
-  body.append(el('div', { class: 'm-reactions' }));
-  wrap.append(
-    (conv.type === 'group' && !mine) ? avatarEl(sender, 30, { round: true }) : el('span', { class: 'm-av' }),
-    body,
-  );
-
-  // context actions
-  wrap.addEventListener('click', (e) => { if (e.detail === 2 && !m.deleted) openMsgActions(m, wrap); });
-  wrap.addEventListener('contextmenu', (e) => { e.preventDefault(); openMsgActions(m, wrap, e.clientX, e.clientY); });
-  return wrap;
-}
-
-function updateMeta(m, mine, node) {
-  const bubble = node.querySelector('.bubble');
-  if (!bubble) return;
-  let meta = bubble.querySelector('.m-meta');
-  if (!meta) {
-    meta = el('div', { class: 'm-meta' });
-    bubble.append(meta);
-  }
-  meta.innerHTML = '';
-  if (mine) {
-    const ticks = el('span', { class: 'ticks', title: 'Status' });
-    const others = (store.conversations.get(ctrl.convId)?.participants || []).filter(p => p !== store.uid);
-    const readers = (m.readBy || []).filter(u => u !== store.uid);
-    const delivered = (m.deliveredTo || []).filter(u => u !== store.uid);
-    if (readers.length >= others.length && others.length > 0) {
-      ticks.classList.add('read');
-      ticks.append(icon('check-check'));
-      if (others.length > 1 && readers.length) ticks.append(el('span', { text: String(readers.length) }));
-    } else if (delivered.length > 0) {
-      ticks.append(icon('check-check'));
-      if (others.length > 1 && delivered.length) ticks.append(el('span', { text: String(delivered.length) }));
-    } else ticks.append(icon('check'));
-    meta.append(ticks);
-  }
-  meta.append(el('span', { text: m.createdAt ? fmtTime(m.createdAt) : 'sending…' }));
-}
-
-function attachPoll(card, m) {
-  const unsub = subscribePoll(m.pollId, poll => {
-    card.innerHTML = '';
-    if (!poll) { card.append(el('div', { class: 'card-body' }, el('p', { text: 'Poll unavailable.' }))); return; }
-    card.append(renderPollCard(poll, m, { convId: ctrl.convId }));
   });
-  ctrl.pollSubs.set(m.pollId, unsub);
+  slot.innerHTML = html;
+  renderIcons(slot);
+  bindMessageEvents(slot);
+  $('[data-load-earlier]', slot)?.addEventListener('click', loadEarlier);
 }
-function attachQuiz(card, m) {
-  const unsub = subscribeQuiz(m.quizId, quiz => {
-    card.innerHTML = '';
-    if (!quiz) { card.append(el('div', { class: 'card-body' }, el('p', { text: 'Quiz unavailable.' }))); return; }
-    card.append(renderQuizCard(quiz, m, { convId: ctrl.convId }));
+
+let hasMoreMessages = false;
+
+function renderMessageRow(m, showAv) {
+  const out = m.senderId === state.user.uid;
+  const conv = state.activeConv;
+  const cls = ['msg-row', out ? 'out' : 'in'];
+  if (showAv && !out) cls.push('show-av'); else if (!out) cls.push('cont');
+  if (m._pending) cls.push('pending');
+
+  const showSenderName = conv.type === 'group' && !out && showAv && m.type !== 'system';
+  const body = m.deleted ? `<em>Message deleted</em>` : bubbleContent(m, out);
+  const reactions = renderReactions(m);
+  const replyHtml = m.replyTo ? `
+    <button class="reply-quote" data-jump="${esc(m.replyTo.id)}" type="button">
+      <span class="rq-name">${esc(m.replyTo.senderName || '')}</span>
+      <span class="rq-text">${esc(shortPreview(m.replyTo))}</span>
+    </button>` : '';
+
+  const actions = m.type === 'system' || m.deleted ? '' : `
+    <div class="msg-actions" data-actions="${esc(m.id)}">
+      <button data-act="react" title="React">${icon('smile-plus')}</button>
+      <button data-act="reply" title="Reply">${icon('reply')}</button>
+      ${m.type === 'text' && !out ? `<button data-act="copy" title="Copy">${icon('copy')}</button>` : ''}
+      ${m.type === 'text' ? `<button data-act="forward" title="Forward">${icon('forward')}</button>` : ''}
+      ${m.type === 'text' && out && !m._pending ? `<button data-act="edit" title="Edit">${icon('pen-line')}</button>` : ''}
+      ${!m._pending ? `<button data-act="delete" class="danger" title="Delete">${icon('trash-2')}</button>` : ''}
+      ${!out && !m._pending ? `<button data-act="report" title="Report">${icon('flag')}</button>` : ''}
+    </div>`;
+
+  const meta = m.type === 'system' ? '' : `
+    <div class="msg-meta">
+      ${m._pending ? `<span class="muted">${m._failed ? '<span class="send-failed">Failed · tap to retry</span>' : 'Sending…'}</span>`
+      : `<span class="msg-time">${esc(fmtTime(m.createdAt))}</span>${m.editedAt ? '<span class="edited-tag muted">edited</span>' : ''}${out && !m._pending ? receiptsHtml(m) : ''}`}
+    </div>`;
+
+  if (m.type === 'system') {
+    return `<div class="sys-msg">${esc(m.text)}</div>`;
+  }
+
+  return `<div class="${cls.join(' ')}" data-msg="${esc(m.id)}" data-sender="${esc(m.senderId)}">
+    ${!out ? avatarHTML({ displayName: m.senderName, username: m.senderUsername, photoURL: m.senderPhoto }, 'xs') : ''}
+    <div class="msg-stack">
+      ${showSenderName ? `<div class="sender-name">${esc(m.senderName || '')}</div>` : ''}
+      <div class="bubble ${['image', 'video', 'gif'].includes(m.type) ? 'media' : ''} ${m.deleted ? 'deleted' : ''}">
+        ${replyHtml}${body}
+      </div>
+      ${reactions}
+      ${meta}
+    </div>
+    ${actions}
+  </div>`;
+}
+
+function shortPreview(m) {
+  return m.type === 'image' ? '📷 Photo' : m.type === 'video' ? '🎬 Video'
+    : m.type === 'audio' ? '🎤 Voice message' : m.type === 'file' ? `📎 ${m.mediaName || 'File'}`
+    : m.type === 'poll' ? '📊 Poll' : m.type === 'quiz' ? '🧠 Quiz' : (m.text || 'Message');
+}
+
+function receiptsHtml(m) {
+  const conv = state.activeConv;
+  const others = conv.type === 'dm'
+    ? (conv.participants || convMeta?.participants || []).filter(u => u !== state.user.uid)
+    : (conv.members || convMeta?.members || []).filter(u => u !== state.user.uid);
+  if (!others.length) return '';
+  const myTime = m.clientTime || (m.createdAt?.toMillis?.() || 0);
+  const anyRead = others.some(u => (convMeta?.readAt?.[u] || 0) > myTime - 2000);
+  const anyDelivered = others.some(u => (convMeta?.deliveredAt?.[u] || 0) > myTime - 2000);
+  const cls = anyRead ? 'read' : '';
+  if (anyRead) return `<span class="receipts ${cls}" title="Read">${icon('check-check')}</span>`;
+  if (anyDelivered) return `<span class="receipts ${cls}" title="Delivered">${icon('check-check')}</span>`;
+  return `<span class="receipts" title="Sent">${icon('check')}</span>`;
+}
+
+function renderReactions(m) {
+  const rx = m.reactions || {};
+  const entries = Object.entries(rx).filter(([, uids]) => uids.length);
+  if (!entries.length) return '';
+  return `<div class="rx-row">${entries.map(([emoji, uids]) => `
+    <button class="rx-pill ${uids.includes(state.user.uid) ? 'mine' : ''}" data-rx="${esc(emoji)}" data-msg-id="${esc(m.id)}" title="${esc(uids.map(uid => uid === state.user.uid ? 'You' : uid).join(', '))}">
+      <span>${esc(emoji)}</span><span class="n">${uids.length}</span>
+    </button>`).join('')}</div>`;
+}
+
+function bubbleContent(m, out) {
+  switch (m.type) {
+    case 'image':
+      return `<img class="media-img" src="${esc(imgThumb(m.mediaURL, 720))}" alt="Photo" loading="lazy" data-lightbox="${esc(m.mediaURL)}"/>
+        ${m.text ? `<div class="media-caption">${linkify(esc(m.text))}</div>` : ''}`;
+    case 'video':
+      return `<span class="media-video" data-lightbox-video="${esc(m.mediaURL)}">
+          <video src="${esc(m.mediaURL)}" preload="metadata" muted playsinline></video>
+          <span class="play-overlay">${icon('play')}</span>
+        </span>${m.text ? `<div class="media-caption">${linkify(esc(m.text))}</div>` : ''}`;
+    case 'gif':
+      return `<img class="gif-bubble" src="${esc(m.mediaURL)}" alt="GIF" loading="lazy" data-lightbox="${esc(m.mediaURL)}"/>`;
+    case 'file':
+      return `<a class="file-card" href="${esc(m.mediaURL)}" target="_blank" rel="noopener">
+          <span class="file-ico">${icon('file-text')}</span>
+          <span class="file-info">
+            <span class="file-name">${esc(m.mediaName || 'Document')}</span>
+            <span class="file-size">${fmtBytes(m.mediaSize)}</span>
+          </span>
+          <span class="file-dl">${icon('download')}</span>
+        </a>${m.text ? `<div class="media-caption">${linkify(esc(m.text))}</div>` : ''}`;
+    case 'audio':
+      return voicePlayerHTML(m);
+    case 'poll':
+      return `<div data-poll-card="${esc(m.pollId || '')}" data-poll-text="${esc(m.text || '')}"></div>`;
+    case 'quiz':
+      return `<div data-quiz-card="${esc(m.quizId || '')}" data-quiz-fallback="${esc(JSON.stringify({ text: m.text, meta: m.quizMeta || {}, senderName: m.senderName }))}"></div>`;
+    case 'text':
+    default:
+      return linkify(esc(m.text)).replace(/\n/g, '<br/>');
+  }
+}
+
+function voicePlayerHTML(m) {
+  const dur = m.mediaDuration || 0;
+  const bars = Array.from({ length: 26 }, (_, i) => {
+    const seed = Math.sin(i * 3.7 + m.id.length) * 10000;
+    const r = Math.abs(seed - Math.floor(seed));
+    return `<i style="height:${18 + Math.round(r * 82)}%" data-bar="${i}"></i>`;
+  }).join('');
+  return `<div class="voice-player" data-voice="${esc(m.mediaURL)}" data-dur="${dur}">
+    <button class="voice-play" data-voice-play>${icon('play')}</button>
+    <div class="voice-track"><div class="voice-bars">${bars}</div></div>
+    <span class="voice-dur" data-voice-dur>${fmtClock(dur)}</span>
+  </div>`;
+}
+
+/* Voice playback engine (one shared audio element) */
+let voiceAudio = null, voiceEl = null;
+function bindVoicePlayers(root) {
+  $$('[data-voice]', root).forEach(el => {
+    const playBtn = $('[data-voice-play]', el);
+    const bars = $$('[data-bar]', el);
+    const durEl = $('[data-voice-dur]', el);
+    const total = parseInt(el.dataset.dur || '0', 10) * 1000;
+    playBtn.onclick = () => {
+      if (voiceEl === el) { voiceAudio.pause(); return; }
+      if (voiceAudio) { voiceAudio.pause(); }
+      voiceAudio = voiceAudio && voiceEl === el ? voiceAudio : new Audio(el.dataset.voice);
+      voiceEl = el;
+      voiceAudio.onloadedmetadata = () => { if (!total && isFinite(voiceAudio.duration)) durEl.textContent = fmtClock(voiceAudio.duration * 1000); };
+      voiceAudio.ontimeupdate = () => {
+        const d = isFinite(voiceAudio.duration) && voiceAudio.duration ? voiceAudio.duration : (total || 1) / 1000;
+        const p = voiceAudio.currentTime / d;
+        bars.forEach((b, i) => b.classList.toggle('played', i / bars.length <= p));
+      };
+      voiceAudio.onended = () => { bars.forEach(b => b.classList.remove('played')); voiceEl = null; playBtn.innerHTML = icon('play'); };
+      voiceAudio.play();
+      playBtn.innerHTML = icon('pause');
+    };
   });
-  ctrl.quizSubs.set(m.quizId, unsub);
 }
 
-// ---------- typing indicator ----------
-function updateTypingUI() {
-  if (!ctrl) return;
-  const scroll = ctrl.el.scroll;
-  let t = scroll.querySelector('.typing-row');
-  if (ctrl.typingUsers?.length) {
-    if (!t) {
-      t = el('div', { class: 'msg in typing-row' });
-      t.append(el('div', { class: 'msg-body' }, el('div', { class: 'typing-bubble' }, el('i'), el('i'), el('i'))));
-      scroll.append(t);
-    }
-  } else t?.remove();
-  updateHeader();
-  if (ctrl.atBottom) scroll.scrollTop = scroll.scrollHeight;
+/* ── events on the message list ────────────────────────────────────── */
+function bindMessageEvents(slot) {
+  $$('[data-lightbox]', slot).forEach(el => el.onclick = () => openLightbox(el.dataset.lightbox));
+  $$('[data-lightbox-video]', slot).forEach(el => el.onclick = () => openLightbox(el.dataset.lightboxVideo, true));
+  bindVoicePlayers(slot);
+
+  $$('[data-jump]', slot).forEach(el => el.onclick = () => {
+    const row = slot.querySelector(`[data-msg="${el.dataset.jump}"]`);
+    if (row) { row.classList.add('hit'); row.scrollIntoView({ behavior: 'smooth', block: 'center' }); setTimeout(() => row.classList.remove('hit'), 1400); }
+  });
+
+  $$('[data-rx]', slot).forEach(el => el.onclick = () => toggleReaction(state.activeConv.id, el.dataset.msgId, el.dataset.rx).catch(e => toast(e.message, 'error')));
+
+  $$('[data-msg]', slot).forEach(row => {
+    const mid = row.dataset.msg;
+    const msg = messages.find(x => x.id === mid);
+    const act = row.querySelector('.msg-actions');
+    if (!act || !msg) return;
+    $('[data-act="react"]', act).onclick = e => openReactionPicker(e.currentTarget, mid);
+    $('[data-act="reply"]', act).onclick = () => { replyTo = msg; renderReplyBar(); composerEl()?.focus(); };
+    $('[data-act="copy"]', act)?.addEventListener('click', () => {
+      navigator.clipboard?.writeText(msg.text || '').then(() => toast('Copied to clipboard', 'success', 1600));
+    });
+    $('[data-act="forward"]', act)?.addEventListener('click', () => forwardDialog(msg));
+    $('[data-act="edit"]', act)?.addEventListener('click', () => editDialog(msg));
+    $('[data-act="report"]', act)?.addEventListener('click', () => reportDialog(msg));
+    const delBtn = $('[data-act="delete"]', act);
+    if (delBtn) delBtn.onclick = async () => {
+      const mine = msg.senderId === state.user.uid;
+      if (mine) {
+        const forEveryone = await confirmDialog({
+          title: 'Delete message',
+          message: 'Delete this message for everyone, or just for you?',
+          okLabel: 'Delete for everyone', danger: true,
+        });
+        if (forEveryone) await deleteMessageForEveryone(state.activeConv.id, msg.id);
+        else await deleteMessageForMe(state.activeConv.id, msg.id);
+      } else {
+        const ok = await confirmDialog({ title: 'Delete message', message: 'Remove this message from your chat?', okLabel: 'Delete for me', danger: true });
+        if (ok) await deleteMessageForMe(state.activeConv.id, msg.id);
+      }
+    };
+    /* long-press → same menu on touch */
+    let pressTimer;
+    row.addEventListener('touchstart', e => {
+      pressTimer = setTimeout(() => { row.classList.add('menu-open'); }, 500);
+    }, { passive: true });
+    row.addEventListener('touchend', () => clearTimeout(pressTimer), { passive: true });
+  });
+
+  $$('[data-poll-card]', slot).forEach(el => window.polls?.hydrate(el, el.dataset.pollCard, el.dataset.pollText));
+  $$('[data-quiz-card]', slot).forEach(el => window.quizzes?.hydrate(el, el.dataset.quizCard, el.dataset.quizFallback));
 }
 
-// ---------- composer ----------
-function buildComposer(conv) {
-  const ta = el('textarea', { rows: 1, placeholder: 'Type a message…', 'aria-label': 'Message' });
-  const emojiBtn = el('button', { class: 'icon-btn', title: 'Emoji', onclick: (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    openEmojiPicker(r, em => { ta.value += em; autoSize(); ta.focus(); });
-  } }, icon('smile'));
-  const attachBtn = el('button', { class: 'icon-btn', title: 'Attach', onclick: (e) => openAttachMenu(e.currentTarget) }, icon('paperclip'));
-  const gifBtn = el('button', { class: 'icon-btn', title: 'GIF', onclick: (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    openGifPicker(r, gif => sendNow({ type: 'gif', gif }));
-  } }, icon('gift'));
-  const micBtn = el('button', { class: 'send-btn', title: 'Record voice message', 'aria-label': 'Record voice message', onclick: () => toggleRecording() }, icon('mic'));
-  const sendBtn = el('button', { class: 'send-btn hidden', title: 'Send', 'aria-label': 'Send message', onclick: () => trySend() }, icon('send'));
+function openReactionPicker(anchor, mid) {
+  const QUICK = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+  const menu = contextMenu(QUICK.map(em => ({ icon: 'sparkles', label: `${em} ${em}`, onClick: () => toggleReaction(state.activeConv.id, mid, em).catch(e => toast(e.message, 'error')) })), anchor);
+  /* replace labels with bare emoji rendering */
+  $$('.menu-item span', menu).forEach((s, i) => { s.textContent = QUICK[i]; s.style.fontSize = '18px'; });
+  $$('.menu-item svg', menu).forEach(s => s.remove());
+}
 
-  const row = el('div', { class: 'composer-row' },
-    emojiBtn, ta, attachBtn, el('button', { class: 'icon-btn dup-mobile', title: 'Send image', onclick: () => sendImagePick() }, icon('image')),
-    gifBtn, sendBtn, micBtn,
-  );
-  const quick = el('div', { class: 'quick-actions' },
-    quickBtn('Photo', 'image', () => sendImagePick()),
-    quickBtn('Video', 'video', () => sendVideoPick()),
-    quickBtn('File', 'file-text', () => sendFilePick()),
-    quickBtn('Poll', 'bar-chart', () => openPollComposer(ctrl.convId)),
-    quickBtn('Quiz', 'clipboard-check', () => openQuizComposer(ctrl.convId)),
-    quickBtn('GIF', 'gift', (e) => { const r = e.currentTarget.getBoundingClientRect(); openGifPicker(r, gif => sendNow({ type: 'gif', gif })); }),
-  );
-  const recNote = el('div', { class: 'recording-note hidden' }, el('i'), el('span', { text: 'Recording…' }), el('span', { class: 'timer', text: '0:00' }),
-    el('button', { class: 'linklike danger', onclick: () => toggleRecording(true) }, 'Cancel'));
-  const replyBar = el('div', { class: 'reply-bar hidden' });
-  const editNote = el('div', { class: 'edit-note hidden' });
-
-  const wrap = el('div', { class: 'composer' }, replyBar, editNote, recNote, row, quick);
-
-  const autoSize = () => {
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 120) + 'px';
-    const has = ta.value.trim().length > 0;
-    sendBtn.classList.toggle('hidden', !has && !ctrl.recording);
-    micBtn.classList.toggle('hidden', has);
+async function editDialog(msg) {
+  const m = openModal({
+    title: 'Edit message',
+    body: `<textarea id="editTa" style="width:100%;min-height:110px;border:1px solid var(--border);border-radius:12px;padding:12px;background:var(--surface-2);outline:0;resize:vertical;font:inherit">${esc(msg.text)}</textarea>`,
+    foot: `<button class="btn btn-secondary btn-sm" data-cancel>Cancel</button><button class="btn btn-primary btn-sm" data-save>Save</button>`,
+  });
+  $('[data-cancel]', m.el).onclick = m.close;
+  $('[data-save]', m.el).onclick = async () => {
+    const t = $('#editTa', m.el).value.trim();
+    if (!t) return;
+    await editMessage(state.activeConv.id, msg.id, t);
+    m.close();
+    toast('Message updated', 'success', 1600);
   };
-  ta.addEventListener('input', () => {
-    autoSize();
-    queueTyping(true);
+}
+
+async function reportDialog(msg) {
+  const m = openModal({
+    title: 'Report message',
+    body: `<p style="color:var(--text-2);font-size:14px;margin:2px 0 12px">Why are you reporting this message from <b>${esc(msg.senderName || 'this member')}</b>?</p>
+      ${['Spam', 'Harassment or bullying', 'Hate speech', 'Inappropriate content', 'Something else'].map(r =>
+        `<button class="q-opt" data-reason="${esc(r)}">${esc(r)}</button>`).join('')}`,
   });
-  ta.addEventListener('blur', () => queueTyping(false));
-  ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      trySend();
-    }
+  $$('#modalRoot .q-opt').forEach(b => b.onclick = async () => {
+    const { reportTarget } = await import('./database.js');
+    await reportTarget({ targetType: 'message', targetId: msg.id, conversationId: state.activeConv.id, reason: b.dataset.reason, details: msg.text || '' });
+    m.close();
+    toast('Report submitted — thank you', 'success');
   });
-  ctrl.autoSize = autoSize;
-  ctrl.ta = ta;
-  ctrl.sendBtn = sendBtn;
-  ctrl.micBtn = micBtn;
-  ctrl.recNote = recNote;
-  ctrl.replyBar = replyBar;
-  ctrl.editNote = editNote;
-  return wrap;
-}
-function quickBtn(label, ic, onClick) {
-  return el('button', { class: 'qa', onclick: onClick }, icon(ic), el('span', { text: label }));
 }
 
-function queueTyping(typing) {
-  if (!ctrl) return;
-  setTyping(ctrl.convId, typing).catch(() => {});
-  clearTimeout(ctrl.typingTimer);
-  if (typing) ctrl.typingTimer = setTimeout(() => setTyping(ctrl.convId, false).catch(() => {}), 5000);
+async function forwardDialog(msg) {
+  const convs = state.convList.filter(c => c.id !== state.activeConv?.id);
+  const m = openModal({
+    title: 'Forward message',
+    body: convs.length ? `<div style="display:grid;gap:2px">${convs.map(c => `
+      <button class="item" data-fwd="${esc(c.id)}" data-fwd-type="${esc(c.type)}">
+        ${avatarHTML(c.type === 'group' ? { displayName: c.name, photoURL: c.photoURL, username: c.name } : { displayName: c.peerName || c.displayName || 'Chat', photoURL: c.peerPhoto, username: c.peerUsername }, 'sm')}
+        <span class="item-body"><span class="item-name">${esc(c.type === 'group' ? c.name : c.peerName || c.displayName || '')}</span></span>
+        ${icon('forward')}
+      </button>`).join('')}</div>`
+      : emptyState({ iconName: 'send', title: 'No other chats', text: 'You need another conversation to forward to.' }),
+  });
+  $$('#modalRoot [data-fwd]').forEach(b => b.onclick = async () => {
+    const payload = msg.type === 'text' ? { type: 'text', text: msg.text } : { ...msg, replyTo: null };
+    delete payload.id; delete payload.createdAt; delete payload._pending; delete payload.reactions;
+    try {
+      if (b.dataset.fwdType === 'group') {
+        await sendMessage(b.dataset.fwd, payload);
+      } else {
+        const target = convs.find(c => c.id === b.dataset.fwd);
+        await sendDmFirstMessage(otherUid(target), payload);
+      }
+      m.close();
+      toast('Forwarded', 'success', 1600);
+    } catch (e) { toast(e.message, 'error'); }
+  });
 }
 
-function wireComposer() { /* per-conversation listeners were attached in buildComposer */ }
-
-function setReply(m) {
-  ctrl.replyTo = m;
-  const bar = ctrl.replyBar;
-  bar.innerHTML = '';
-  bar.append(
-    icon('corner-up-left', 'ic-16'),
-    el('div', { class: 'm-quote' },
-      el('b', { text: m.senderId === store.uid ? 'You' : store.users.get(m.senderId)?.displayName || 'User' }),
-      el('span', { text: (m.text || messagePreview(m)).slice(0, 120) })),
-    el('button', { class: 'icon-btn plain', 'aria-label': 'Cancel reply', onclick: () => { ctrl.replyTo = null; bar.classList.add('hidden'); } }, icon('x')),
-  );
-  bar.classList.remove('hidden');
-  ctrl.ta?.focus();
+/* ── search within conversation ────────────────────────────────────── */
+function toggleSearch() {
+  const bar = $('[data-chat-search]');
+  searchMode = !searchMode;
+  bar.classList.toggle('hidden', !searchMode);
+  if (searchMode) {
+    $('input', bar).focus();
+    $('input', bar).oninput = debounce(e => runConvSearch(e.target.value), 220);
+  } else {
+    $$('[data-msg].hit').forEach(el => el.classList.remove('hit'));
+    $('[data-search-nav]').textContent = '';
+  }
+}
+function runConvSearch(q) {
+  q = q.trim().toLowerCase();
+  const slot = $('[data-messages]');
+  $$('.msg-row.hit', slot).forEach(el => el.classList.remove('hit'));
+  searchHits = [];
+  $('[data-search-nav]').textContent = '';
+  if (!q) return;
+  searchHits = messages.filter(m => {
+    if (m.deleted) return false;
+    const hay = (m.text || m.mediaName || '').toLowerCase();
+    return hay.includes(q) || m.type === 'image' && 'photo'.includes(q)
+      || m.type === 'video' && 'video'.includes(q)
+      || m.type === 'audio' && 'voice audio'.includes(q)
+      || m.type === 'file' && 'file document'.includes(q)
+      || m.type === 'poll' && 'poll'.includes(q)
+      || m.type === 'quiz' && 'quiz'.includes(q);
+  });
+  if (searchHits.length) {
+    searchIdx = 0;
+    jumpToHit(0);
+  } else {
+    $('[data-search-nav]').textContent = 'No results';
+  }
+}
+function jumpToHit(i) {
+  const m = searchHits[i];
+  if (!m) return;
+  searchIdx = i;
+  $('[data-search-nav]').textContent = `${i + 1}/${searchHits.length}`;
+  const row = $(`[data-msg="${m.id}"]`);
+  if (row) {
+    row.classList.add('hit');
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => row.classList.remove('hit'), 1600);
+  }
 }
 
-function trySend() {
-  if (!ctrl) return;
-  if (ctrl.recording) { finishRecording(false); return; }
-  const text = ctrl.ta.value.trim();
-  if (!text) return;
-  if (ctrl.editing) {
-    const { convId, mid } = ctrl.editing;
-    editMessage(convId, mid, text).then(() => { cancelEdit(); }).catch(err => toast('Edit failed', err.message, { error: true }));
+/* ── composer ──────────────────────────────────────────────────────── */
+function renderComposer() {
+  const wrap = $('[data-composer]');
+  const blocked = state.activeConv?.type === 'dm' && isBlocked(otherUid(state.activeConv));
+  if (blocked) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:20px"><p style="margin:0">You blocked this user. Unblock them from Settings → Privacy or their profile to send messages.</p></div>`;
     return;
   }
-  sendNow({ type: 'text', text });
-  ctrl.ta.value = '';
-  ctrl.autoSize();
-  ctrl.sendBtn.classList.add('hidden');
-  ctrl.micBtn.classList.remove('hidden');
-  queueTyping(false);
+  wrap.innerHTML = `
+    <div data-attach-slot></div>
+    <div class="composer" id="composer">
+      <button class="icon-btn" data-c="emoji" title="Emoji">${icon('smile')}</button>
+      <textarea id="composerInput" rows="1" placeholder="Type a message…" aria-label="Message"></textarea>
+      <button class="icon-btn" data-c="attach" title="Attach">${icon('paperclip')}</button>
+      <button class="icon-btn" data-c="image" title="Photo">${icon('image')}</button>
+      <button class="send-btn" data-c="send" title="Send">${icon('send')}</button>
+    </div>
+    <div class="quick-row">
+      <button class="quick-btn" data-c="image"><span data-icon="image"></span><span class="q-label">Photo</span></button>
+      <button class="quick-btn" data-c="video"><span data-icon="video"></span><span class="q-label">Video</span></button>
+      <button class="quick-btn" data-c="file"><span data-icon="file"></span><span class="q-label">File</span></button>
+      <button class="quick-btn" data-c="poll"><span data-icon="bar-chart-3"></span><span class="q-label">Poll</span></button>
+      <button class="quick-btn" data-c="quiz"><span data-icon="graduation-cap"></span><span class="q-label">Quiz</span></button>
+      <button class="quick-btn" data-c="gif"><span class="gif-tag">GIF</span></button>
+    </div>`;
+
+  const input = composerEl();
+  input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 132)}px`;
+    onTyping();
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submitComposer(); }
+  });
+  input.addEventListener('blur', () => setTyping(state.activeConv.id, false));
+
+  $$('[data-c]', wrap).forEach(btn => btn.onclick = () => composerAction(btn.dataset.c, btn));
+  renderIcons(wrap);
 }
 
-// Optimistic send with offline queue + retry
-async function sendNow(payload) {
-  if (!ctrl) return;
-  if (ctrl.replyTo) {
-    payload.replyTo = {
-      id: ctrl.replyTo.id, senderId: ctrl.replyTo.senderId,
-      senderName: store.users.get(ctrl.replyTo.senderId)?.displayName || '',
-      text: (ctrl.replyTo.text || messagePreview(ctrl.replyTo)).slice(0, 140), type: ctrl.replyTo.type,
-    };
-    ctrl.replyTo = null;
-    ctrl.replyBar.classList.add('hidden');
+const notifyTyping = throttle((on) => setTyping(state.activeConv?.id, on), 2200);
+function onTyping() { notifyTyping(true); }
+
+function composerAction(action, btn) {
+  const conv = state.activeConv;
+  switch (action) {
+    case 'emoji': openEmojiPicker(btn); break;
+    case 'attach': attachMenu(btn); break;
+    case 'image': pickAndStage('image'); break;
+    case 'video': pickAndStage('video'); break;
+    case 'file': pickAndStage('file'); break;
+    case 'poll': window.polls?.createDialog(conv); break;
+    case 'quiz': window.quizzes?.createDialog(conv); break;
+    case 'gif': openGifPicker(btn); break;
+    case 'send': submitComposer(); break;
+    case 'cancel-rec': stopRecording(true).then(() => { recording = null; renderComposer(); toast('Recording discarded', 'info', 1600); }); break;
   }
-  const convId = ctrl.convId;
+}
+
+function attachMenu(anchor) {
+  const items = [
+    { icon: 'image', label: 'Photo', onClick: () => pickAndStage('image') },
+    { icon: 'video', label: 'Video', onClick: () => pickAndStage('video') },
+    { icon: 'file', label: 'Document', onClick: () => pickAndStage('file') },
+    { icon: 'mic', label: 'Voice message (hold mic or use 🎤)', onClick: () => startVoiceFlow() },
+    '-',
+    { icon: 'bar-chart-3', label: 'Create poll', onClick: () => window.polls?.createDialog(state.activeConv) },
+    { icon: 'graduation-cap', label: 'Create quiz', onClick: () => window.quizzes?.createDialog(state.activeConv) },
+    { icon: 'gift', label: 'Send a GIF', onClick: () => openGifPicker(anchor) },
+  ];
+  contextMenu(items, anchor);
+}
+
+function pickAndStage(kind) {
+  const accepts = {
+    image: 'image/*', video: 'video/*',
+    file: '.pdf,.txt,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx',
+  };
+  pickFile(accepts[kind], file => {
+    const id = `up_${Date.now()}`;
+    attachment = { file, kind, id, uploading: true, progress: 0 };
+    renderAttachment();
+    uploadAny(file, p => {
+      attachment && (attachment.progress = p);
+      const bar = $('#attachSlotBar');
+      if (bar) bar.style.width = `${p}%`;
+    }, id).then(({ kind: k, result }) => {
+      attachment = { ...attachment, uploading: false, kind: k, url: result.secure_url, name: file.name, size: result.bytes, duration: result.duration, result };
+      renderAttachment();
+    }).catch(err => {
+      if (err.message?.includes('cancel')) { attachment = null; renderAttachment(); return; }
+      attachment = null; renderAttachment();
+      toast(err.message, 'error');
+    });
+  });
+}
+
+function renderAttachment() {
+  const slot = $('[data-attach-slot]');
+  if (!slot) return;
+  if (!attachment) { slot.innerHTML = ''; return; }
+  if (attachment.uploading) {
+    slot.innerHTML = `<div class="uploading-chip">
+      <span class="attach-thumb">${icon(detectIcon(attachment.kind))}</span>
+      <div class="attach-info"><div class="attach-name">${esc(attachment.file.name)}</div>
+      <div class="attach-sub">Uploading… ${attachment.progress}%</div></div>
+      <div class="upload-bar"><i id="attachSlotBar" style="width:${attachment.progress}%"></i></div>
+      <button class="up-cancel" data-up-cancel title="Cancel upload">${icon('x')}</button>
+    </div>`;
+    renderIcons(slot);
+    $('[data-up-cancel]', slot).onclick = () => { cancelUpload(attachment.id); attachment = null; renderAttachment(); };
+    return;
+  }
+  slot.innerHTML = `<div class="attach-bar">
+    <div class="attach-preview">
+      <span class="attach-thumb">${attachment.kind === 'image' ? `<img src="${esc(imgThumb(attachment.url, 160))}"/>` : icon(detectIcon(attachment.kind))}</span>
+      <div class="attach-info">
+        <input class="attach-input" id="attachCaption" placeholder="Add a caption…" maxlength="300"/>
+        <div class="attach-sub">${esc(attachment.name || attachment.kind)} · ${fmtBytes(attachment.size)}</div>
+      </div>
+      <button class="icon-btn" data-attach-remove>${icon('trash-2')}</button>
+    </div>
+    <button class="btn btn-primary btn-sm" data-attach-send>Send</button>
+  </div>`;
+  renderIcons(slot);
+  $('[data-attach-remove]', slot).onclick = () => { attachment = null; renderAttachment(); };
+  $('[data-attach-send]', slot).onclick = sendAttachment;
+  $('#attachCaption', slot)?.focus();
+}
+
+function detectIcon(kind) {
+  return { image: 'image', video: 'video', audio: 'mic', file: 'file-text' }[kind] || 'file';
+}
+
+async function sendAttachment() {
+  const conv = state.activeConv;
+  if (!attachment?.url) return;
+  const caption = $('#attachCaption')?.value.trim() || '';
+  const payload = {
+    type: attachment.kind,
+    mediaURL: attachment.url,
+    mediaName: attachment.name,
+    mediaSize: attachment.size,
+    ...(attachment.duration ? { mediaDuration: attachment.duration } : {}),
+    text: caption,
+  };
+  attachment = null;
+  renderAttachment();
+  await deliver(conv, payload);
+}
+
+/* ── emoji picker ──────────────────────────────────────────────────── */
+function openEmojiPicker(anchor) {
+  const pk = $('#emojiPicker');
+  pk.classList.remove('hidden');
+  const r = anchor.getBoundingClientRect();
+  positionPicker(pk, anchor);
+  buildEmojiPicker(em => {
+    if (emojiTarget === 'composer') {
+      const input = composerEl();
+      if (!input) return;
+      const { selectionStart: s, selectionEnd: e2, value } = input;
+      input.value = value.slice(0, s) + em + value.slice(e2);
+      input.selectionStart = input.selectionEnd = s + em.length;
+      input.focus();
+    } else if (emojiTarget.startsWith('rx:')) {
+      const mid = emojiTarget.slice(3);
+      toggleReaction(state.activeConv.id, mid, em).catch(e => toast(e.message, 'error'));
+    }
+  });
+  const closer = e => {
+    if (!pk.contains(e.target) && e.target !== anchor && !anchor.contains(e.target)) {
+      pk.classList.add('hidden');
+      document.removeEventListener('mousedown', closer);
+    }
+  };
+  setTimeout(() => document.addEventListener('mousedown', closer), 0);
+}
+function positionPicker(pk, anchor) {
+  const r = anchor.getBoundingClientRect();
+  const pw = pk.offsetWidth, ph = pk.offsetHeight;
+  let x = Math.min(r.left, innerWidth - pw - 12);
+  let y = r.top - ph - 8;
+  if (y < 10) y = r.bottom + 8;
+  if (y + ph > innerHeight - 8) y = Math.max(10, innerHeight - ph - 10);
+  pk.style.left = `${Math.max(10, x)}px`;
+  pk.style.top = `${y}px`;
+}
+
+/* ── GIF picker (KLIPY) ────────────────────────────────────────────── */
+function openGifPicker(anchor) {
+  const pk = $('#gifPicker');
+  pk.classList.remove('hidden');
+  positionPicker(pk, anchor);
+  if (!gifConfigured()) {
+    pk.innerHTML = `<div class="picker-note">${icon('plug-zap')}
+      <div style="font-weight:700;color:var(--text);margin-bottom:4px">GIF service not configured</div>
+      GIF search needs the GIF API credential. The app owner adds it once during deployment —
+      after that, trending GIFs and search appear here, and sharing works instantly.
+    </div>`;
+    return;
+  }
+  pk.innerHTML = `
+    <div class="emoji-search searchbar">${icon('search')}<input id="gifSearch" type="text" placeholder="Search GIFs…" aria-label="Search GIFs"/></div>
+    <div class="gif-grid" data-gif-grid><div class="skeleton" style="grid-column:1/-1;height:120px"></div></div>`;
+  const grid = $('[data-gif-grid]', pk);
+  const input = $('#gifSearch', pk);
+  const render = items => {
+    grid.innerHTML = items.length ? items.map((g, i) =>
+      `<button class="gif-cell" data-gif="${i}"><img src="${esc(g.thumb)}" alt="GIF" loading="lazy"/></button>`).join('')
+      : `<div class="picker-note">${icon('search-x')}<div>No GIFs found</div></div>`;
+    $$('[data-gif]', grid).forEach(b => b.onclick = () => {
+      const g = items[+b.dataset.gif];
+      pushGifRecent(g);
+      deliver(state.activeConv, { type: 'gif', mediaURL: g.url, text: '' });
+      pk.classList.add('hidden');
+    });
+  };
+  gifTrending().then(render).catch(e => {
+    grid.innerHTML = `<div class="picker-note">${icon('plug-zap')}<div>GIF service unavailable right now.</div></div>`;
+  });
+  input.oninput = debounce(() => {
+    const q = input.value.trim();
+    if (!q) { gifTrending().then(render); return; }
+    grid.innerHTML = `<div class="skeleton" style="grid-column:1/-1;height:120px"></div>`;
+    gifSearch(q).then(render).catch(() => {
+      grid.innerHTML = `<div class="picker-note">${icon('plug-zap')}<div>Search failed — try again.</div></div>`;
+    });
+  }, 320);
+  const closer = e => {
+    if (!pk.contains(e.target) && e.target !== anchor && !anchor.contains(e.target)) {
+      pk.classList.add('hidden');
+      document.removeEventListener('mousedown', closer);
+    }
+  };
+  setTimeout(() => document.addEventListener('mousedown', closer), 0);
+}
+
+/* ── voice message flow ────────────────────────────────────────────── */
+async function startVoiceFlow() {
+  const conv = state.activeConv;
   try {
-    if (!navigator.onLine) throw Object.assign(new Error('offline'), { offline: true });
-    await sendMessage(convId, payload);
+    await startRecording(ms => {
+      const send = $('[data-c="send"]');
+      if (send) send.title = `Recording… ${fmtClock(ms)}`;
+    });
+    /* swap send button into "stop & send" mode */
+    const send = $('[data-c="send"]');
+    send.classList.add('mic-mode');
+    send.innerHTML = icon('square');
+    send.onclick = async () => {
+      const res = await stopRecording(false);
+      send.classList.remove('mic-mode');
+      send.innerHTML = icon('send');
+      send.onclick = () => composerAction('send');
+      if (!res) return;
+      toast('Uploading voice message…', 'info', 1800);
+      const file = new File([res.blob], `voice_${Date.now()}.${res.ext}`, { type: res.blob.type });
+      try {
+        const { result } = await uploadAny(file, () => {});
+        await deliver(conv, { type: 'audio', mediaURL: result.secure_url, mediaDuration: Math.round(res.ms / 1000), mediaSize: res.blob.size });
+      } catch (e) { toast(`Voice message failed: ${e.message}`, 'error'); }
+    };
+  } catch (e) {
+    toast(e.message || 'Microphone unavailable', 'error');
+  }
+}
+
+/* ── reply bar ─────────────────────────────────────────────────────── */
+function renderReplyBar() {
+  const slot = $('[data-attach-slot]');
+  if (!slot) return;
+  if (!replyTo) return;
+  if (attachment) { toast('Send or remove the attachment first', 'info', 2200); replyTo = null; return; }
+  slot.innerHTML = `<div class="attach-bar" style="border-left:3px solid var(--primary)">
+    <div class="attach-preview">
+      <span class="attach-thumb">${icon('reply')}</span>
+      <div class="attach-info">
+        <div class="attach-name" style="color:var(--primary)">${esc(replyTo.senderName || 'Message')}</div>
+        <div class="attach-sub ellipsis">${esc(shortPreview(replyTo))}</div>
+      </div>
+      <button class="icon-btn" data-reply-cancel>${icon('x')}</button>
+    </div>
+  </div>`;
+  renderIcons(slot);
+  $('[data-reply-cancel]', slot).onclick = () => { replyTo = null; renderReplyBarClear(); composerEl()?.focus(); };
+  composerEl()?.focus();
+}
+function renderReplyBarClear() { const s = $('[data-attach-slot]'); if (s && !attachment) s.innerHTML = ''; }
+
+/* ── send pipeline with offline outbox ─────────────────────────────── */
+const OUTBOX_KEY = 'geechat.outbox';
+function loadOutbox() { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY)) || []; } catch { return []; } }
+function saveOutbox(list) { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(list.slice(0, 50))); } catch { /* */ } }
+
+function stagePending(conv, payload) {
+  /* offline queue: keep text rows visible locally until connectivity returns */
+  pendingRows.push({
+    _pending: true, _failed: !state.online, id: `tmp_${Date.now()}`,
+    senderId: state.user.uid, senderName: state.me.displayName,
+    ...payload, createdAt: null, clientTime: Date.now(),
+  });
+  renderMessages();
+  const s = scrollEl(); if (s) s.scrollTop = s.scrollHeight;
+}
+
+export async function deliver(conv, payload, opts = {}) {
+  if (!payload.text?.trim() && !payload.mediaURL && !payload.pollId && !payload.quizId) return;
+  try {
+    let id;
+    if (conv.type === 'dm') id = await sendDmFirstMessage(otherUid(conv), payload);
+    else id = await sendMessage(conv.id, payload);
+    replyTo = null;
+    renderReplyBarClear();
+    return id;
   } catch (err) {
-    if (err.offline || /network|offline/i.test(err.message || '')) {
-      queueOffline(convId, payload);
-      toast('Offline', 'Message saved — it will send automatically when you reconnect.', { icon: 'wifi-off' });
+    console.warn('send failed', err);
+    if (payload.type === 'text') {
+      const ob = loadOutbox();
+      ob.push({ convId: conv.type === 'dm' ? conv.id : conv.id, convType: conv.type, peerUid: conv.type === 'dm' ? otherUid(conv) : null, payload, at: Date.now() });
+      saveOutbox(ob);
+      stagePending(conv, { ...payload, _failed: !state.online });
+      toast(state.online ? 'Message queued — will retry' : 'Offline — message saved and will send when you reconnect', 'info', 4200);
+      bus.emit('chat:queued');
     } else {
-      toast('Message not sent', err.message || 'Please try again.', { error: true, icon: 'alert-circle' });
+      toast(err.message || 'Could not send — check your connection', 'error');
+    }
+    return null;
+  }
+}
+
+function submitComposer() {
+  const conv = state.activeConv;
+  const input = composerEl();
+  if (!conv || !input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  input.style.height = 'auto';
+  setTyping(conv.id, false);
+  if (replyTo) {
+    deliver(conv, {
+      type: 'text', text,
+      replyTo: { id: replyTo.id, text: shortPreview(replyTo), senderName: replyTo.senderName, type: replyTo.type },
+    });
+  } else {
+    deliver(conv, { type: 'text', text });
+  }
+  input.focus();
+}
+
+export async function flushOutbox() {
+  const ob = loadOutbox();
+  if (!ob.length) return;
+  const remaining = [];
+  for (const item of ob) {
+    try {
+      if (item.convType === 'dm') await sendDmFirstMessage(item.peerUid, item.payload);
+      else await sendMessage(item.convId, item.payload);
+    } catch {
+      remaining.push(item);
     }
   }
-}
-
-const OUTBOX_KEY = 'geechat.outbox';
-function queueOffline(convId, payload) {
-  let out = [];
-  try { out = JSON.parse(localStorage.getItem(OUTBOX_KEY)) || []; } catch { /* ignore */ }
-  out.push({ convId, payload, at: Date.now() });
-  try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(out)); } catch { /* ignore */ }
-}
-export function flushOutbox() {
-  let out = [];
-  try { out = JSON.parse(localStorage.getItem(OUTBOX_KEY)) || []; } catch { return; }
-  if (!out.length) return Promise.resolve();
-  const remaining = [];
-  return out.reduce((chain, item) => chain.then(async () => {
-    try { await sendMessage(item.convId, item.payload); }
-    catch { remaining.push(item); }
-  }), Promise.resolve()).then(() => {
-    try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(remaining)); } catch { /* ignore */ }
-    if (out.length && !remaining.length) toast('Back online', 'Your pending messages were delivered.', { icon: 'wifi-off' });
-  });
-}
-window.addEventListener('online', () => flushOutbox());
-
-// attachments
-async function sendImagePick() {
-  const file = await pickFile('image/*');
-  if (file) sendMediaFile(file, 'image');
-}
-async function sendVideoPick() {
-  const file = await pickFile('video/*');
-  if (file) sendMediaFile(file, 'video');
-}
-async function sendFilePick() {
-  const file = await pickFile('*/*');
-  if (file) sendMediaFile(file, 'file');
-}
-async function sendMediaFile(file, kind) {
-  try { validateFile(file, kind); } catch (err) { return toast('Upload blocked', err.message, { error: true }); }
-  const bubble = makeProgressBubble(kind === 'file' ? 'Uploading file…' : `Uploading ${kind}…`, () => controller.abort());
-  const controller = new AbortController();
-  ctrl.el.scroll.append(bubble.node);
-  ctrl.el.scroll.scrollTop = ctrl.el.scroll.scrollHeight;
-  try {
-    const media = await uploadMedia(file, { kind, onProgress: p => bubble.set(p) });
-    bubble.remove();
-    await sendNow({ type: kind, text: '', media });
-  } catch (err) {
-    bubble.remove();
-    if (err.cancelled) toast('Upload cancelled');
-    else toast('Upload failed', err.message, { error: true });
+  saveOutbox(remaining);
+  if (ob.length > remaining.length) {
+    toast(`${ob.length - remaining.length} queued message${ob.length - remaining.length > 1 ? 's' : ''} delivered`, 'success');
+    pendingRows = [];
+    renderMessages();
   }
 }
+bus.on('net:online', () => flushOutbox());
 
-// voice notes
-async function toggleRecording(cancel = false) {
-  if (!ctrl) return;
-  if (cancel || ctrl.recording && cancel) { await finishRecording(true); return; }
-  if (ctrl.recording) { await finishRecording(false); return; }
-  try {
-    ctrl.recorder = new VoiceRecorder();
-    await ctrl.recorder.start();
-    ctrl.recording = true;
-    ctrl.recNote.classList.remove('hidden');
-    ctrl.micBtn.classList.add('recording');
-    ctrl.micBtn.classList.remove('hidden');
-    ctrl.sendBtn.classList.add('hidden');
-    const start = Date.now();
-    ctrl.recTimer = setInterval(() => {
-      ctrl.recNote.querySelector('.timer').textContent = fmtDuration((Date.now() - start) / 1000);
-    }, 500);
-  } catch (err) {
-    toast('Microphone unavailable', err.message || 'Check browser permissions.', { error: true });
-  }
-}
-async function finishRecording(discard) {
-  clearInterval(ctrl.recTimer);
-  ctrl.recording = false;
-  ctrl.recNote.classList.add('hidden');
-  ctrl.micBtn.classList.remove('recording');
-  const rec = ctrl.recorder;
-  ctrl.recorder = null;
-  const file = await rec?.stop(discard).catch(() => null);
-  if (!file || discard) return;
-  const bubble = makeProgressBubble('Uploading voice…', () => {});
-  ctrl.el.scroll.append(bubble.node);
-  try {
-    const media = await uploadMedia(file, { kind: 'audio', onProgress: p => bubble.set(p) });
-    media.name = 'Voice message';
-    bubble.remove();
-    await sendNow({ type: 'voice', media });
-  } catch (err) {
-    bubble.remove();
-    toast('Upload failed', err.message, { error: true });
-  }
-}
-
-// attachment menu
-function openAttachMenu(anchor) {
-  const menu = el('div', { class: 'attachment-menu' });
+/* ── conversation options menu ─────────────────────────────────────── */
+function convMenu(e) {
+  const conv = state.activeConv;
   const items = [
-    ['image', 'Photo or video', () => pickFile('image/*,video/*').then(f => f && (f.type.startsWith('video/') ? sendMediaFile(f, 'video') : sendMediaFile(f, 'image')))],
-    ['video', 'Video', () => sendVideoPick()],
-    ['file-text', 'Document', () => sendFilePick()],
-    ['bar-chart', 'Create poll', () => openPollComposer(ctrl.convId)],
-    ['clipboard-check', 'Create quiz', () => openQuizComposer(ctrl.convId)],
-  ];
-  for (const [ic, label, fn] of items) {
-    menu.append(el('button', { onclick: () => { menu.remove(); fn(); } }, icon(ic), el('span', { text: label })));
-  }
-  ctrl.el.composer.style.position = 'relative';
-  ctrl.el.composer.append(menu);
-  const closer = (e) => { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener('click', closer, true); } };
-  setTimeout(() => document.addEventListener('click', closer, true), 10);
-}
-
-// ---------- message actions ----------
-const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
-
-function openMsgActions(m, wrap, x = null, y = null) {
-  const conv = store.conversations.get(ctrl.convId);
-  const mine = m.senderId === store.uid;
-  const rect = wrap.getBoundingClientRect();
-  const px = x ?? rect.left + rect.width / 2 - 120;
-  const py = y ?? rect.top - 54;
-
-  const bar = el('div', { class: 'react-bar' });
-  REACTIONS.forEach(r => bar.append(el('button', { onclick: () => { bar.remove(); reactToMessage(ctrl.convId, m.id, store.uid, r).catch(() => {}); } }, r)));
-  bar.append(el('button', { title: 'More reactions', onclick: () => {
-    bar.remove();
-    const r2 = rect;
-    openEmojiPicker({ left: r2.left, top: r2.top, bottom: r2.bottom, right: r2.right, width: r2.width, height: r2.height }, em => {
-      reactToMessage(ctrl.convId, m.id, store.uid, em).catch(() => {});
-    }, { reactions: true });
-  } }, '➕'));
-  document.body.append(bar);
-  bar.style.left = Math.max(8, Math.min(px, window.innerWidth - bar.offsetWidth - 8)) + 'px';
-  bar.style.top = Math.max(8, py < 8 ? rect.bottom + 8 : py) + 'px';
-  const barCloser = (e) => { if (!bar.contains(e.target)) { bar.remove(); document.removeEventListener('click', barCloser, true); } };
-  setTimeout(() => document.addEventListener('click', barCloser, true), 10);
-
-  const actions = [];
-  if (!m.deleted) actions.push(
-    { label: 'Reply', icon: 'corner-up-left', onClick: () => setReply(m) },
-    (m.type === 'text') ? { label: 'Copy text', icon: 'copy', onClick: () => {
-      navigator.clipboard?.writeText(m.text).then(() => toast('Copied', 'Message text copied to clipboard.'));
-    } } : null,
-    ['text', 'image', 'video', 'file', 'gif'].includes(m.type) ? { label: 'Forward', icon: 'forward', onClick: () => openForward(m) } : null,
-    mine && m.type === 'text' ? { label: 'Edit message', icon: 'pencil', onClick: () => startEdit(m) } : null,
-    mine ? { label: 'Delete for everyone', icon: 'trash-2', danger: true, onClick: async () => {
-      if (await confirmDialog('Delete message?', 'Everyone in this conversation will see it as deleted.')) {
-        await deleteMessage(ctrl.convId, m.id);
-      }
-    } } : null,
-    { sep: true },
-    { label: 'Delete for me', icon: 'x', onClick: () => { hideLocally(ctrl.convId, m.id); ctrl.msgs = ctrl.msgs.filter(x2 => x2.id !== m.id); renderMessages(); } },
-    { label: 'Report message', icon: 'flag', danger: true, onClick: () => reportDialog(conv, store.users.get(m.senderId), m) },
-  );
-  const r = rect;
-  openMenu(actions.filter(Boolean), Math.min(px, window.innerWidth - 200), (y ?? rect.bottom + 6) + 40, {});
-}
-
-function startEdit(m) {
-  ctrl.editing = { convId: ctrl.convId, mid: m.id };
-  ctrl.ta.value = m.text;
-  ctrl.autoSize();
-  ctrl.editNote.innerHTML = '';
-  ctrl.editNote.append(
-    icon('pencil', 'ic-16'),
-    el('span', { text: 'Editing message' }),
-    el('button', { class: 'linklike', onclick: () => cancelEdit() }, 'Cancel'),
-  );
-  ctrl.editNote.classList.remove('hidden');
-  ctrl.ta.focus();
-}
-function cancelEdit() {
-  ctrl.editing = null;
-  ctrl.ta.value = '';
-  ctrl.autoSize();
-  ctrl.editNote.classList.add('hidden');
-}
-
-// forward
-function openForward(m) {
-  const convs = [...store.conversations.values()].filter(c => c.type !== 'system');
-  const body = el('div', { class: 'sr-list scroll-y', style: 'max-height:340px;' });
-  if (!convs.length) body.append(el('div', { class: 'pk-empty', text: 'You have no conversations yet.' }));
-  for (const c of convs) {
-    body.append(el('div', { class: 'user-row', onclick: async () => {
-      modal.close();
-      try {
-        if (m.type === 'poll') {
-          const pollDoc = await new Promise(res => { const u = subscribePoll(m.pollId, p => { if (p) res(p); }); setTimeout(() => { u(); res(null); }, 4000); });
-          if (!pollDoc) throw new Error('Poll unavailable');
-          await openPollComposer(c.id, { preset: pollDoc });
-        } else if (m.type === 'quiz') {
-          const quizDoc = await new Promise(res => { const u = subscribeQuiz(m.quizId, q => { if (q) res(q); }); setTimeout(() => { u(); res(null); }, 4000); });
-          if (!quizDoc) throw new Error('Quiz unavailable');
-          await openQuizComposer(c.id, { preset: quizDoc });
-        } else {
-          await sendMessage(c.id, { type: m.type, text: m.text || '', media: m.media, gif: m.gif });
-        }
-        toast('Forwarded', `Sent to ${convTitle(c)}`);
-      } catch (err) { toast('Forward failed', err.message, { error: true }); }
+    { icon: 'search', label: 'Search in conversation', onClick: () => { if (!searchMode) toggleSearch(); } },
+    { icon: 'info', label: 'Conversation info', onClick: () => window.app?.openConvInfo(conv) },
+    '-',
+    { icon: 'flag', label: 'Report conversation', onClick: async () => {
+      const { reportTarget } = await import('./database.js');
+      await reportTarget({ targetType: 'conversation', targetId: conv.id, conversationId: conv.id, reason: 'Reported from chat' });
+      toast('Report submitted', 'success');
     } },
-      avatarEl(c.type === 'group' ? { displayName: c.group?.name || 'G', photoURL: c.group?.photoURL } : store.users.get(c.participants.find(p => p !== store.uid)), 42),
-      el('div', { class: 'ur-mid' }, el('b', { text: convTitle(c) }), el('small', { text: c.type === 'group' ? 'Group' : `@${store.users.get(c.participants.find(p => p !== store.uid))?.username || ''}` })),
-    ));
+  ];
+  if (conv.type === 'group') {
+    items.push('-', { icon: 'log-out', label: 'Leave group', danger: true, onClick: () => window.app?.leaveGroupFlow(conv) });
+  } else {
+    const uid = otherUid(conv);
+    const blocked = isBlocked(uid);
+    items.push('-', blocked
+      ? { icon: 'shield-off', label: 'Unblock user', onClick: async () => { const { unblockUser } = await import('./database.js'); await unblockUser(uid); toast('User unblocked', 'success'); } }
+      : { icon: 'shield', label: 'Block user', danger: true, onClick: async () => {
+          const ok = await confirmDialog({ title: 'Block user', message: 'They will no longer be able to message you or appear in search.', okLabel: 'Block', danger: true });
+          if (ok) { const { blockUser } = await import('./database.js'); await blockUser(uid); toast('User blocked', 'success'); }
+        } });
   }
-  const modal = openModal({ title: 'Forward to…', icon: 'forward', body });
+  contextMenu(items, e.currentTarget);
 }
 
-// report
-function reportDialog(conv, user, msg = null) {
-  const input = el('textarea', { rows: 3, placeholder: 'Describe the problem (optional)' });
-  const reasonSel = el('select', { class: 'input' },
-    el('option', { value: 'spam', text: 'Spam or scams' }),
-    el('option', { value: 'harassment', text: 'Harassment or bullying' }),
-    el('option', { value: 'inappropriate', text: 'Inappropriate content' }),
-    el('option', { value: 'other', text: 'Something else' }),
-  );
-  reasonSel.style.cssText = 'width:100%;padding:11px 14px;border-radius:14px;border:1px solid var(--border);background:var(--surface);color:var(--text);';
-  input.style.cssText = 'width:100%;padding:11px 14px;border-radius:14px;border:1px solid var(--border);background:var(--surface);color:var(--text);resize:none;';
-  openModal({
-    title: msg ? 'Report message' : user ? `Report @${user.username}` : 'Report conversation', icon: 'flag',
-    body: el('div', {}, reasonSel, input),
-    actions: [
-      { label: 'Cancel', class: 'btn-ghost' },
-      { label: 'Submit report', class: 'btn-small', onClick: async (close) => {
-        await reportContent({
-          targetType: msg ? 'message' : user ? 'user' : 'conversation',
-          targetId: msg ? `${conv.id}/${msg.id}` : user ? user.id : conv.id,
-          reason: reasonSel.value, details: input.value.trim().slice(0, 500),
-        });
-        close();
-        toast('Report submitted', 'Our moderators will review it. Thank you.');
-      } },
-    ],
-  });
+/* typing expiry ticker (updates group header text without extra reads) */
+setInterval(() => {
+  if (state.activeConv?.type === 'group' && convMeta) {
+    const anyTyping = Object.entries(convMeta.typing || {}).some(([uid, exp]) => uid !== state.user.uid && exp > Date.now());
+    const sub = $('[data-head-sub]');
+    if (sub && anyTyping && !sub.querySelector('.typing-dot')) renderHeadSubTyping();
+    else if (sub && !anyTyping && sub.querySelector('.typing-dot')) renderHeadSubTyping();
+  }
+}, 1500);
+
+/* keyboard-aware composer on mobile */
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const onResize = () => {
+    const s = scrollEl();
+    if (s && state.activeConv) s.scrollTop = s.scrollHeight;
+    document.body.classList.toggle('kb-open', (innerHeight - vv.height) > 120);
+  };
+  vv.addEventListener('resize', debounce(onResize, 120));
 }
 
-// ---------- lightbox ----------
-function openLightbox(url, image = true) {
-  const lb = qs('#lightbox');
-  const body = lb.querySelector('.lb-body');
-  body.innerHTML = '';
-  body.append(image ? el('img', { src: url, alt: 'Media preview' }) : el('video', { src: url, controls: true, autoplay: true }));
-  lb.classList.remove('hidden');
-}
-qs('#lightbox')?.addEventListener('click', (e) => {
-  if (e.target.id === 'lightbox' || e.target.closest('.lb-close')) {
-    e.currentTarget.classList.add('hidden');
-    e.currentTarget.querySelector('.lb-body').innerHTML = '';
-  }
-});
+/* expose for other modules */
+window.polls = window.polls || {};
+window.quizzes = window.quizzes || {};

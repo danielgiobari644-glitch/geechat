@@ -1,781 +1,904 @@
-// GeeChat — data layer: profiles, presence, friendships, conversations, messages.
+/* GeeChat — database.js
+   All data access: profiles, settings, presence, discovery, friendships,
+   conversations, messages, polls, quizzes, groups and notifications. */
+
 import {
-  getFirestore, collection, doc, addDoc, setDoc, getDoc, getDocs, updateDoc, deleteDoc,
-  onSnapshot, query, where, orderBy, limit as fsLimit, startAfter, serverTimestamp,
-  arrayUnion, arrayRemove, increment, writeBatch, runTransaction, deleteField,
-} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
-import { fs as fb, DEFAULT_SETTINGS } from './firebase.js';
-export { DEFAULT_SETTINGS };
+  db, auth,
+  collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, addDoc,
+  query, where, orderBy, limit, serverTimestamp, onSnapshot, runTransaction,
+  writeBatch, arrayUnion, arrayRemove, increment, documentId, deleteField,
+  startAfter,
+} from './firebase.js';
+import { EMULATOR_MODE } from './firebase.js';
 
-const db = () => fb.db;
-export { serverTimestamp, arrayUnion, arrayRemove, increment, deleteField, writeBatch };
-
-// ---------- central store ----------
-export const store = {
-  me: null,                 // my users/{uid} document
-  uid: null,
-  settings: { ...DEFAULT_SETTINGS },
-  users: new Map(),         // uid -> user doc cache (live where subscribed)
-  userSubs: new Map(),      // uid -> {unsub, count, cbs:Set}
-  conversations: new Map(), // convId -> conversation doc
-  activeConvId: null,
-  friends: new Map(),       // uid -> friendship doc
-  incomingRequests: [],
-  outgoingRequests: [],
-  groupInvites: [],
-  notifications: [],
-  blocks: new Set(),        // uids I blocked
-  blockedMe: new Set(),     // uids who blocked me (loaded lazily for DM guards)
-  listeners: new Map(),     // key -> unsub
-  messageLimit: 60,
-};
-
-// ---------- helpers ----------
-// onSnapshot can throw synchronously when the network layer cannot start
-// (offline, blocked project, bad credentials). Degrade gracefully instead of
-// breaking the UI flow.
-function safeOnSnapshot(queryOrRef, cb, errCb) {
+/* The Firestore emulator does not attach auth tokens to transactions.
+   Production Firestore is unaffected. When running under the emulator we
+   transparently fall back to an equivalent read-then-write that is still
+   fully protected by the security rules. */
+export async function runTxOrFallback(txBody, fallbackFn) {
   try {
-    return onSnapshot(queryOrRef, cb, (e) => { console.warn('listener:', e?.code || e?.message); errCb?.(e); });
-  } catch (e) {
-    console.warn('listener unavailable:', e?.code || e?.message);
-    return () => {};
-  }
-}
-
-export function userRef(uid) { return doc(db(), 'users', uid); }
-export async function getUser(uid) {
-  if (store.users.has(uid)) return store.users.get(uid);
-  const snap = await getDoc(userRef(uid));
-  if (!snap.exists()) return null;
-  const data = { id: snap.id, ...snap.data() };
-  store.users.set(uid, data);
-  return data;
-}
-
-// Live-subscribe to a user document with reference counting.
-// A null snapshot (deleted profile, offline metadata, auth issues) never
-// wipes the last known-good cache — cbs receive the cached fallback.
-export function subscribeUser(uid, cb) {
-  if (!uid) return () => {};
-  let entry = store.userSubs.get(uid);
-  if (!entry) {
-    entry = { cbs: new Set(), unsub: safeOnSnapshot(userRef(uid), snap => {
-      const data = snap.exists() ? { id: snap.id, ...snap.data() } : null;
-      if (data) store.users.set(uid, data);
-      const payload = data || store.users.get(uid) || null;
-      entry.cbs.forEach(fn => fn(payload));
-    }) };
-    store.userSubs.set(uid, entry);
-  }
-  entry.cbs.add(cb);
-  getUser(uid).then(u => cb(u));
-  return () => {
-    entry.cbs.delete(cb);
-    if (!entry.cbs.size) { entry.unsub(); store.userSubs.delete(uid); }
-  };
-}
-
-export async function saveDeviceToken(token, platform) {
-  await setDoc(doc(db(), 'deviceTokens', token), { uid: store.uid, platform, createdAt: serverTimestamp() }, { merge: true });
-}
-export async function removeDeviceToken(token) {
-  await deleteDoc(doc(db(), 'deviceTokens', token)).catch(() => {});
-}
-
-// ---------- presence ----------
-let heartbeat = null;
-export function startPresence() {
-  if (!store.uid) return;
-  const setOnline = (online) => {
-    updateDoc(userRef(store.uid), { online, lastSeen: serverTimestamp() }).catch(() => {});
-  };
-  setOnline(true);
-  clearInterval(heartbeat);
-  heartbeat = setInterval(() => setOnline(document.visibilityState !== 'hidden'), 60000);
-  window.addEventListener('pagehide', () => setOnline(false), { once: true });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') setOnline(true);
-    else updateDoc(userRef(store.uid), { lastSeen: serverTimestamp() }).catch(() => {});
-  });
-}
-export function stopPresence() {
-  clearInterval(heartbeat);
-  if (store.uid) updateDoc(userRef(store.uid), { online: false, lastSeen: serverTimestamp() }).catch(() => {});
-}
-
-// ---------- profiles & settings ----------
-export const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._]{1,18})[a-z0-9]$/i;
-
-export async function isUsernameAvailable(username) {
-  const lower = username.toLowerCase();
-  const snap = await getDoc(doc(db(), 'usernames', lower));
-  return !snap.exists();
-}
-
-// Atomically reserve a username inside the caller's transaction.
-export async function reserveUsername(tx, username, uid) {
-  const lower = username.toLowerCase();
-  const ref = doc(db(), 'usernames', lower);
-  const snap = await tx.get(ref);
-  if (snap.exists()) {
-    if (snap.data().uid === uid) return;
-    const err = new Error('That username is already taken.');
-    err.code = 'username-taken';
-    throw err;
-  }
-  tx.set(ref, { uid, createdAt: serverTimestamp() });
-}
-
-export async function updateProfile(patch) {
-  await updateDoc(userRef(store.uid), patch);
-}
-
-export async function updateSettings(patch) {
-  const next = { ...store.settings, ...patch };
-  store.settings = next;
-  await updateDoc(userRef(store.uid), { settings: next });
-}
-
-export function persistLocalSettings(next) {
-  // Theme preference is mirrored locally so the correct theme paints before
-  // the profile document loads on next launch (no flash of wrong theme).
-  try { localStorage.setItem('geechat.theme', next); } catch { /* ignore */ }
-}
-
-// ---------- search & discovery ----------
-export async function searchUsers(term, { excludeSelf = true } = {}) {
-  const q = term.trim().toLowerCase().replace(/^@/, '');
-  if (!q) return [];
-  const snap = await getDocs(query(
-    collection(db(), 'users'),
-    where('usernameLower', '>=', q),
-    where('usernameLower', '<=', q + '\uf8ff'),
-    fsLimit(12),
-  ));
-  let users = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-  if (excludeSelf) users = users.filter(u => u.id !== store.uid);
-  return users;
-}
-
-export async function discoverGroups() {
-  const snap = await getDocs(query(
-    collection(db(), 'conversations'),
-    where('type', '==', 'group'),
-    where('group.privacy', '==', 'public'),
-    orderBy('updatedAt', 'desc'),
-    fsLimit(30),
-  ));
-  return snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(c => !(c.participants || []).includes(store.uid));
-}
-
-// ---------- blocks & reports ----------
-const blockId = (a, b) => `${a}_${b}`;
-export async function blockUser(uid) {
-  await setDoc(doc(db(), 'blocks', blockId(store.uid, uid)), { blocker: store.uid, blocked: uid, createdAt: serverTimestamp() });
-  store.blocks.add(uid);
-}
-export async function unblockUser(uid) {
-  await deleteDoc(doc(db(), 'blocks', blockId(store.uid, uid))).catch(() => {});
-  store.blocks.delete(uid);
-}
-export async function loadBlocks() {
-  const snap = await getDocs(query(collection(db(), 'blocks'), where('blocker', '==', store.uid)));
-  store.blocks = new Set(snap.docs.map(d => d.data().blocked));
-}
-export async function reportContent({ targetType, targetId, reason, details = '' }) {
-  await addDoc(collection(db(), 'reports'), {
-    reporterUid: store.uid, targetType, targetId, reason, details, createdAt: serverTimestamp(),
-  });
-}
-
-// ---------- friendships ----------
-// The ordered friend-request queries require composite indexes
-// (firestore.indexes.json). Until they are deployed, Firebase rejects them
-// with failed-precondition — degrade to an empty list instead of letting
-// that failure brick the whole login chain.
-async function safeGetDocs(q, label) {
-  try {
-    return await getDocs(q);
+    return await runTransaction(db, txBody);
   } catch (err) {
-    if (/failed-precondition|requires an index/i.test(`${err?.code || ''} ${err?.message || ''}`)) {
-      console.warn(`[GeeChat] Missing Firestore index for "${label}". ` +
-        'Deploy firestore.indexes.json (README §2 Step 3: "firebase deploy --only firestore:indexes") ' +
-        'or click the index-creation link in the Firestore error in the console. Showing an empty list meanwhile.');
-      return { docs: [] };
+    if (EMULATOR_MODE && (err?.code === 'permission-denied' || /permission/i.test(err?.message || ''))) {
+      return fallbackFn();
     }
     throw err;
   }
 }
-export async function loadFriendState() {
-  const [fr, frOut, fsAll, blocks] = await Promise.all([
-    safeGetDocs(query(collection(db(), 'friendRequests'), where('toUid', '==', store.uid), where('status', '==', 'pending'), orderBy('createdAt', 'desc')), 'incoming friend requests'),
-    safeGetDocs(query(collection(db(), 'friendRequests'), where('fromUid', '==', store.uid), where('status', '==', 'pending'), orderBy('createdAt', 'desc')), 'outgoing friend requests'),
-    getDocs(query(collection(db(), 'friendships'), where('users', 'array-contains', store.uid))),
-    getDocs(query(collection(db(), 'blocks'), where('blocker', '==', store.uid))),
-  ]);
-  store.incomingRequests = fr.docs.map(d => ({ id: d.id, ...d.data() }));
-  store.outgoingRequests = frOut.docs.map(d => ({ id: d.id, ...d.data() }));
-  store.friends = new Map();
-  for (const d of fsAll.docs) {
-    const f = { id: d.id, ...d.data() };
-    const other = f.users.find(u => u !== store.uid);
-    store.friends.set(other, f);
-  }
-  store.blocks = new Set(blocks.docs.map(d => d.data().blocked));
+import { state, bus, addUnsub } from './store.js';
+import { toast } from './ui.js';
+
+/* ── helpers ───────────────────────────────────────────────────────── */
+export const dmId = (a, b) => `dm_${[a, b].sort().join('_')}`;
+const convMembers = c => c?.type === 'group' ? (c.members || []) : (c.participants || []);
+export const isMember = c => convMembers(c).includes(state.user?.uid);
+export const isAdmin = c => c?.admins?.includes(state.user?.uid) || c?.ownerId === state.user?.uid;
+export function isBlocked(uid) { return (state.blocked || []).includes(uid); }
+
+function stripUser(u) {
+  /* public projection — never exposes email or private data */
+  return {
+    uid: u.uid, username: u.username, displayName: u.displayName,
+    bio: u.bio || '', photoURL: u.photoURL || '',
+    online: !!u.online, lastSeen: u.lastSeen || null,
+    settings: u.settings || {}, createdAt: u.createdAt || null,
+  };
 }
 
-export async function sendFriendRequest(targetUid, targetSettings) {
-  if (store.blocks.has(targetUid)) throw new Error('Unblock this person first.');
-  if (store.friends.has(targetUid)) throw new Error('You are already friends.');
-  const existing = store.outgoingRequests.find(r => r.toUid === targetUid);
-  if (existing) throw new Error('Your request is already pending.');
-  const incoming = store.incomingRequests.find(r => r.fromUid === targetUid);
-  if (incoming) throw new Error('This person already sent you a request — accept it instead.');
+/* ── my profile & settings ─────────────────────────────────────────── */
+export async function ensureUserDoc(user) {
+  const ref = doc(db, 'users', user.uid);
+  const snap = await getDoc(ref);
+  if (snap.exists()) return snap.data();
 
-  // Duplicate prevention via deterministic id. Any previous request document
-  // (cancelled / declined) is removed first so the fresh request is a true
-  // create under the security rules. When the target's policy allows
-  // automatic acceptance, the request is created pre-accepted and the
-  // friendship document is written directly (mirrored by rules).
-  const needsApproval = targetSettings?.requireFriendApproval !== false;
-  const dupId = `${store.uid}_${targetUid}`;
-  await deleteDoc(doc(db(), 'friendRequests', dupId)).catch(() => {});
-  await setDoc(doc(db(), 'friendRequests', dupId), {
-    fromUid: store.uid, toUid: targetUid,
-    status: needsApproval ? 'pending' : 'accepted',
+  /* First sign-in with Google (or doc missing): build a profile. */
+  let base = (user.displayName || '').trim() || user.email.split('@')[0];
+  let username = (user.email.split('@')[0]).toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 15) || 'user';
+  if (!/^[a-z0-9_]{3,20}$/.test(username)) username = 'user' + username.slice(0, 12);
+  for (let i = 0; i < 6; i++) {
+    const candidate = i === 0 ? username : `${username}${Math.floor(1000 + Math.random() * 9000)}`;
+    try {
+      await runTxOrFallback(
+        async tx => {
+          const r = doc(db, 'usernames', candidate);
+          const s = await tx.get(r);
+          if (s.exists()) throw new Error('taken');
+          tx.set(r, { uid: user.uid, createdAt: serverTimestamp() });
+        },
+        async () => {
+          const s = await getDoc(doc(db, 'usernames', candidate));
+          if (s.exists()) throw new Error('taken');
+          await setDoc(doc(db, 'usernames', candidate), { uid: user.uid, createdAt: serverTimestamp() });
+        }
+      );
+      username = candidate;
+      break;
+    } catch (err) {
+      if (i === 5) { username = `user_${user.uid.slice(0, 8).toLowerCase()}`; }
+    }
+  }
+  const data = {
+    uid: user.uid,
+    username,
+    usernameLower: username,
+    displayName: base,
+    bio: '',
+    photoURL: user.photoURL || '',
+    online: true,
     createdAt: serverTimestamp(),
-  });
-
-  if (!needsApproval) {
-    const [a, b] = [store.uid, targetUid].sort();
-    await setDoc(doc(db(), 'friendships', `${a}_${b}`), { users: [a, b], createdAt: serverTimestamp() }, { merge: true });
-    await loadFriendState();
-    notify([targetUid], {
-      type: 'friend-accepted', title: 'Friend added',
-      body: `${store.me.displayName} (@${store.me.username}) is now your friend`,
-      link: 'friends', actorUid: store.uid,
-    });
-    return { autoAccepted: true };
-  }
-  notify([targetUid], {
-    type: 'friend-request', title: 'New friend request',
-    body: `${store.me.displayName} (@${store.me.username}) wants to connect`,
-    link: 'friends', actorUid: store.uid,
-  });
-  return { autoAccepted: false };
+    lastSeen: serverTimestamp(),
+    settings: {
+      requireFriendApproval: true, requireGroupApproval: true,
+      showOnline: true, showLastSeen: true, readReceipts: true,
+      profileVisibility: 'everyone',
+    },
+  };
+  await setDoc(ref, data, { merge: true });
+  await setDoc(doc(db, 'userSettings', user.uid), {
+    theme: 'auto',
+    notif: { push: true, sound: true, messages: true, groups: true, friendRequests: true, previews: true },
+    updatedAt: serverTimestamp(),
+  }, { merge: true });
+  return { ...data, username };
 }
 
-async function acceptFriendRequestCore(request) {
-  const [a, b] = [request.fromUid, request.toUid].sort();
+export function watchMe(uid, cb) {
+  return addUnsub(onSnapshot(doc(db, 'users', uid), snap => cb(snap.exists() ? snap.data() : null)));
+}
+export function watchSettings(uid, cb) {
+  return addUnsub(onSnapshot(doc(db, 'userSettings', uid), snap => cb(snap.exists() ? snap.data() : null)));
+}
+export async function saveSettings(patch) {
+  await updateDoc(doc(db, 'userSettings', state.user.uid), { ...patch, updatedAt: serverTimestamp() });
+}
+export async function savePrivacy(patch) {
+  await updateDoc(doc(db, 'users', state.user.uid), { [`settings.${Object.keys(patch)[0]}`]: Object.values(patch)[0] });
+}
+export async function saveProfile(patch) {
+  await updateDoc(doc(db, 'users', state.user.uid), patch);
+}
+
+/* ── presence heartbeat ────────────────────────────────────────────── */
+let heartbeatTimer = null;
+export function startPresence() {
+  const touch = async (on) => {
+    try {
+      const privacy = state.me?.settings || {};
+      const patch = { online: on && !!privacy.showOnline };
+      if (privacy.showLastSeen || privacy.showOnline) patch.lastSeen = serverTimestamp();
+      await updateDoc(doc(db, 'users', state.user.uid), patch);
+    } catch { /* transient */ }
+  };
+  touch(true);
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    if (!document.hidden && state.online) touch(true);
+  }, 45000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) touch(true); });
+  window.addEventListener('pagehide', () => touch(false));
+}
+export function stopPresence() { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+export function isRecentlyActive(u) {
+  if (!u?.lastSeen) return false;
+  const t = u.lastSeen.toMillis ? u.lastSeen.toMillis() : Date.now() - 0;
+  return Date.now() - t < 120000;
+}
+
+/* ── blocks & reports ──────────────────────────────────────────────── */
+export function watchBlocks(uid, cb) {
+  const q = query(collection(db, 'blocks'), where('blocker', '==', uid));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => d.data().blocked))));
+}
+export async function blockUser(uid) {
+  await setDoc(doc(db, 'blocks', `${state.user.uid}_${uid}`), {
+    blocker: state.user.uid, blocked: uid, createdAt: serverTimestamp(),
+  });
+  await removeFriendship(state.user.uid, uid);
+}
+export async function unblockUser(uid) {
+  await deleteDoc(doc(db, 'blocks', `${state.user.uid}_${uid}`));
+}
+export async function reportTarget({ targetId, targetType, reason, details, conversationId = '' }) {
+  await addDoc(collection(db, 'reports'), {
+    reporterId: state.user.uid, targetType, targetId,
+    conversationId, reason, details: details || '', createdAt: serverTimestamp(),
+  });
+}
+
+/* ── discovery ─────────────────────────────────────────────────────── */
+export async function searchUsernames(prefix) {
+  const p = prefix.trim().toLowerCase();
+  if (!p) return [];
+  const q = query(
+    collection(db, 'usernames'),
+    orderBy(documentId()),
+    where(documentId(), '>=', p),
+    where(documentId(), '<=', p + '\uf8ff'),
+    limit(12)
+  );
+  const snap = await getDocs(q);
+  const uids = snap.docs.map(d => d.data().uid).filter(uid => uid && uid !== state.user.uid && !isBlocked(uid));
+  const users = [];
+  for (const uid of [...new Set(uids)]) {
+    const us = await getDoc(doc(db, 'users', uid));
+    if (!us.exists()) continue;
+    const u = us.data();
+    if (u.settings?.profileVisibility === 'friends' && !state.friends.some(f => f.uid === uid)) continue;
+    users.push(stripUser(u));
+  }
+  return users;
+}
+export async function getUserByUsername(username) {
+  const snap = await getDoc(doc(db, 'usernames', username.trim().toLowerCase()));
+  if (!snap.exists()) return null;
+  const u = await getDoc(doc(db, 'users', snap.data().uid));
+  return u.exists() ? stripUser(u.data()) : null;
+}
+export async function getUser(uid) {
+  const s = await getDoc(doc(db, 'users', uid));
+  return s.exists() ? stripUser(s.data()) : null;
+}
+export function watchUser(uid, cb) {
+  return onSnapshot(doc(db, 'users', uid), s => cb(s.exists() ? stripUser(s.data()) : null));
+}
+
+export async function discoverableGroups() {
+  const snap = await getDocs(query(collection(db, 'groups'), where('discoverable', '==', true), limit(30)));
+  return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+    .filter(g => !(g.members || []).includes(state.user.uid))
+    .filter(g => !(g.members || []).some(m => isBlocked(m)));
+}
+
+/* ── friendships ───────────────────────────────────────────────────── */
+export async function removeFriendship(a, b) {
+  const id = [a, b].sort().join('_');
+  await deleteDoc(doc(db, 'friendships', id)).catch(() => {});
+}
+export function watchFriends(cb) {
+  const q = query(collection(db, 'friendships'), where('users', 'array-contains', state.user.uid));
+  return addUnsub(onSnapshot(q, async snap => {
+    const others = snap.docs.map(d => d.data().users.find(u => u !== state.user.uid)).filter(Boolean);
+    const profiles = [];
+    for (const uid of others) {
+      const cached = state.friends.find(f => f.uid === uid);
+      profiles.push(cached || await getUser(uid));
+    }
+    cb(profiles.filter(Boolean));
+  }));
+}
+
+/* Friend requests */
+export async function sendFriendRequest(target) {
+  const me = state.user.uid;
+  if (isBlocked(target.uid)) throw new Error('You have blocked this user.');
+  if (state.friends.some(f => f.uid === target.uid)) throw new Error('You are already friends.');
+  if (target.settings?.requireFriendApproval === false) {
+    /* the recipient allows direct adds */
+    await setDoc(doc(db, 'friendships', [me, target.uid].sort().join('_')), {
+      users: [me, target.uid].sort(), createdAt: serverTimestamp(),
+    });
+    await createNotification({
+      uid: target.uid, type: 'friend_accept', title: 'New friend',
+      body: `${state.me.displayName} (@${state.me.username}) added you as a friend.`,
+      link: 'friends', fromUid: me, fromName: state.me.displayName,
+    });
+    await createNotification({
+      uid: me, type: 'friend_accept', title: 'Friend added',
+      body: `You are now friends with ${target.displayName} (@${target.username}).`,
+      link: 'friends', fromUid: target.uid, fromName: target.displayName,
+    });
+    return { instant: true };
+  }
+  const dup = await getDocs(query(collection(db, 'friendRequests'),
+    where('from', '==', me), where('to', '==', target.uid), where('status', '==', 'pending'), limit(1)));
+  if (!dup.empty) throw new Error('Request already sent.');
+  await addDoc(collection(db, 'friendRequests'), {
+    from: me, fromName: state.me.displayName, fromUsername: state.me.username,
+    fromPhoto: state.me.photoURL || '',
+    to: target.uid, toName: target.displayName, toUsername: target.username,
+    status: 'pending', createdAt: serverTimestamp(),
+  });
+  await createNotification({
+    uid: target.uid, type: 'friend_request', title: 'Friend request',
+    body: `${state.me.displayName} (@${state.me.username}) wants to connect.`,
+    link: 'friends', fromUid: me, fromName: state.me.displayName,
+  });
+  return { instant: false };
+}
+export async function respondFriendRequest(req, accept) {
+  if (accept) {
+    const me = state.user.uid;
+    await runTxOrFallback(
+      async tx => {
+        tx.update(doc(db, 'friendRequests', req.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        tx.set(doc(db, 'friendships', [me, req.from].sort().join('_')), {
+          users: [me, req.from].sort(), createdAt: serverTimestamp(),
+        });
+      },
+      async () => {
+        await updateDoc(doc(db, 'friendRequests', req.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        await setDoc(doc(db, 'friendships', [me, req.from].sort().join('_')), {
+          users: [me, req.from].sort(), createdAt: serverTimestamp(),
+        });
+      }
+    );
+    await createNotification({
+      uid: req.from, type: 'friend_accept', title: 'Request accepted',
+      body: `${state.me.displayName} (@${state.me.username}) accepted your friend request.`,
+      link: 'friends', fromUid: me, fromName: state.me.displayName,
+    });
+  } else {
+    await updateDoc(doc(db, 'friendRequests', req.id), { status: 'declined', updatedAt: serverTimestamp() });
+  }
+}
+export async function cancelFriendRequest(req) {
+  await deleteDoc(doc(db, 'friendRequests', req.id));
+}
+export function watchIncomingRequests(cb) {
+  const q = query(collection(db, 'friendRequests'), where('to', '==', state.user.uid), where('status', '==', 'pending'));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() })))));
+}
+export function watchOutgoingRequests(cb) {
+  const q = query(collection(db, 'friendRequests'), where('from', '==', state.user.uid), where('status', '==', 'pending'));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() })))));
+}
+
+/* ── notifications ─────────────────────────────────────────────────── */
+export async function createNotification({ uid, type, title, body, link = '', fromUid = '', fromName = '', fromPhoto = '' }) {
+  if (!uid || uid === state.user.uid) return;
   try {
-    const batch = writeBatch(db());
-    batch.set(doc(db(), 'friendships', `${a}_${b}`), { users: [a, b], createdAt: serverTimestamp() }, { merge: true });
-    batch.update(doc(db(), 'friendRequests', request.id), { status: 'accepted', updatedAt: serverTimestamp() });
-    await batch.commit();
-  } catch {
-    // Piecewise fallback (e.g. the request doc was removed concurrently).
-    await setDoc(doc(db(), 'friendships', `${a}_${b}`), { users: [a, b], createdAt: serverTimestamp() }, { merge: true });
-    await updateDoc(doc(db(), 'friendRequests', request.id), { status: 'accepted', updatedAt: serverTimestamp() }).catch(() => {});
-  }
-  await loadFriendState();
-  notify([request.fromUid], {
-    type: 'friend-accepted', title: 'Friend request accepted',
-    body: `${store.me.displayName} is now your friend`,
-    link: 'friends', actorUid: store.uid,
-  });
-}
-
-export async function acceptFriendRequest(request) {
-  return acceptFriendRequestCore(request);
-}
-export async function declineFriendRequest(request) {
-  await updateDoc(doc(db(), 'friendRequests', request.id), { status: 'declined', updatedAt: serverTimestamp() });
-  await loadFriendState();
-}
-export async function cancelFriendRequest(request) {
-  await updateDoc(doc(db(), 'friendRequests', request.id), { status: 'cancelled', updatedAt: serverTimestamp() });
-  await loadFriendState();
-}
-export async function removeFriend(uid) {
-  const f = store.friends.get(uid);
-  if (!f) return;
-  await deleteDoc(doc(db(), 'friendships', f.id));
-  await loadFriendState();
-}
-
-// ---------- notifications ----------
-export async function notify(uids, { type, title, body, link, actorUid, conversationId }) {
-  const batch = writeBatch(db());
-  for (const uid of uids) {
-    if (uid === store.uid) continue;
-    batch.set(doc(collection(db(), 'notifications')), {
-      uid, type, title, body: body || '', link: link || null, conversationId: conversationId || null,
-      actorUid: actorUid || store.uid, read: false, createdAt: serverTimestamp(),
+    await addDoc(collection(db, 'notifications'), {
+      uid, type, title, body, link, fromUid, fromName, fromPhoto,
+      read: false, createdAt: serverTimestamp(),
     });
-  }
-  await batch.commit().catch(() => {});
+  } catch { /* non-fatal */ }
 }
-
-export function subscribeNotifications(cb) {
-  const q = query(collection(db(), 'notifications'), where('uid', '==', store.uid), orderBy('createdAt', 'desc'), fsLimit(60));
-  return safeOnSnapshot(q, snap => {
-    store.notifications = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    cb(store.notifications);
-  }, err => console.warn('notifications listener:', err.code));
-}
-export async function markNotificationsRead() {
-  const unread = store.notifications.filter(n => !n.read);
-  const batch = writeBatch(db());
-  unread.forEach(n => batch.update(doc(db(), 'notifications', n.id), { read: true }));
-  await batch.commit();
+export function watchNotifications(cb) {
+  const q = query(collection(db, 'notifications'), where('uid', '==', state.user.uid), orderBy('createdAt', 'desc'), limit(60));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() })))));
 }
 export async function markNotificationRead(id) {
-  await updateDoc(doc(db(), 'notifications', id), { read: true }).catch(() => {});
+  await updateDoc(doc(db, 'notifications', id), { read: true });
+}
+export async function markAllNotificationsRead(ids) {
+  const b = writeBatch(db);
+  ids.forEach(id => b.update(doc(db, 'notifications', id), { read: true }));
+  await b.commit();
 }
 
-// ---------- conversations ----------
-export function dmId(a, b) { return [a, b].sort().join('__'); }
+/* ── conversations ─────────────────────────────────────────────────── */
+export function watchMyDms(cb) {
+  const q = query(collection(db, 'conversations'), where('type', '==', 'dm'), where('participants', 'array-contains', state.user.uid));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, type: 'dm', ...d.data() })))));
+}
+export function watchMyGroups(cb) {
+  const q = query(collection(db, 'conversations'), where('type', '==', 'group'), where('members', 'array-contains', state.user.uid));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, type: 'group', ...d.data() })))));
+}
 
-export async function ensureDm(otherUid) {
-  const id = dmId(store.uid, otherUid);
-  const ref = doc(db(), 'conversations', id);
+export async function openDm(otherUid) {
+  /* Conversation doc is created lazily with the first message. */
+  const id = dmId(state.user.uid, otherUid);
+  const snap = await getDoc(doc(db, 'conversations', id));
+  if (snap.exists()) return { id, type: 'dm', ...snap.data() };
+  return { id, type: 'dm', participants: [state.user.uid, otherUid], peerUid: otherUid, unread: {}, readAt: {}, deliveredAt: {}, typing: {} };
+}
+
+export async function sendDmFirstMessage(peerUid, payload) {
+  const id = dmId(state.user.uid, peerUid);
+  const ref = doc(db, 'conversations', id);
   const snap = await getDoc(ref);
   if (!snap.exists()) {
     await setDoc(ref, {
       type: 'dm',
-      participants: [store.uid, otherUid],
+      participants: [state.user.uid, peerUid],
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      unread: { [store.uid]: 0, [otherUid]: 0 },
-    });
+      unread: {}, readAt: {}, deliveredAt: {}, typing: {},
+      lastMessage: null, updatedAt: serverTimestamp(),
+    }, { merge: true });
   }
-  return id;
+  return sendMessage(id, payload, { participants: [state.user.uid, peerUid], type: 'dm' });
 }
 
-export function subscribeConversations(cb) {
-  const q = query(collection(db(), 'conversations'), where('participants', 'array-contains', store.uid), orderBy('updatedAt', 'desc'), fsLimit(80));
-  return safeOnSnapshot(q, snap => {
-    for (const d of snap.docs) store.conversations.set(d.id, { id: d.id, ...d.data() });
-    const ids = new Set(snap.docs.map(d => d.id));
-    for (const key of [...store.conversations.keys()]) if (!ids.has(key)) store.conversations.delete(key);
-    cb([...store.conversations.values()].sort((a, b) => tsVal(b.updatedAt) - tsVal(a.updatedAt)));
-  }, err => console.warn('conversations listener:', err.code,
-    /failed-precondition/i.test(err.code || '') ? '— missing composite index: deploy firestore.indexes.json (README §2 Step 3)' : ''));
-}
+/* Unified message send — used by chat, polls and quizzes. */
+export async function sendMessage(convId, payload, convSnapshot = null) {
+  const uid = state.user.uid;
+  const msgRef = doc(collection(db, 'conversations', convId, 'messages'));
+  const convRef = doc(db, 'conversations', convId);
 
-export function tsVal(ts) { return ts?.toMillis ? ts.toMillis() : (ts?.seconds ? ts.seconds * 1000 : 0); }
-
-// Group management -----------------------------------------------------------
-export async function createGroup({ name, description, photoURL, memberUids, privacy = 'public' }) {
-  const convRef = doc(collection(db(), 'conversations'));
-  const members = { [store.uid]: { role: 'owner', joinedAt: Date.now() } };
-  for (const uid of memberUids) members[uid] = { role: 'member', joinedAt: Date.now() };
-  await setDoc(convRef, {
-    type: 'group',
-    participants: [store.uid, ...memberUids],
-    members,
+  const message = {
+    senderId: uid,
+    senderName: state.me.displayName,
+    senderUsername: state.me.username,
+    type: payload.type || 'text',
+    text: payload.text || '',
     createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    unread: Object.fromEntries([store.uid, ...memberUids].map(u => [u, 0])),
-    group: {
-      name, description: description || '', photoURL: photoURL || '',
-      ownerId: store.uid, admins: [store.uid], privacy,
-      createdAt: Date.now(),
-    },
-  });
-  if (memberUids.length) {
-    notify(memberUids, {
-      type: 'group-added', title: 'Added to a group',
-      body: `${store.me.displayName} added you to “${name}”`, link: 'groups', conversationId: convRef.id, actorUid: store.uid,
-    });
-  }
-  return convRef.id;
-}
-
-export async function updateGroupInfo(convId, patch) {
-  const conv = store.conversations.get(convId);
-  const updates = { updatedAt: serverTimestamp() };
-  for (const [k, v] of Object.entries(patch)) updates[`group.${k}`] = v;
-  if (patch.name != null) updates['lastMessage.displayName'] = patch.name;
-  await updateDoc(doc(db(), 'conversations', convId), updates);
-}
-
-export async function setGroupMemberRole(convId, uid, role) {
-  await updateDoc(doc(db(), 'conversations', convId), {
-    [`members.${uid}.role`]: role,
-    ...(role === 'admin' ? { 'group.admins': arrayUnion(uid) } : { 'group.admins': arrayRemove(uid) }),
-    updatedAt: serverTimestamp(),
-  });
-}
-
-// Deterministic invitation id lets security rules verify acceptance.
-export const inviteId = (convId, uid) => `inv_${convId}_${uid}`;
-
-export async function inviteToGroup(conv, uid, targetSettings, inviterIsAdmin) {
-  if (conv.members?.[uid]) throw new Error('Already a member.');
-  const iid = inviteId(conv.id, uid);
-  const existing = store.groupInvites.find(i => i.id === iid && i.status === 'pending');
-  if (existing) throw new Error('An invitation is already pending.');
-  const needsApproval = targetSettings?.requireGroupApproval !== false;
-  // Remove any previous (declined / cancelled) invitation doc so the fresh
-  // invitation is a true create under the security rules.
-  await deleteDoc(doc(db(), 'groupInvitations', iid)).catch(() => {});
-  await setDoc(doc(db(), 'groupInvitations', iid), {
-    id: iid, groupId: conv.id, groupName: conv.group?.name || 'a group',
-    fromUid: store.uid, toUid: uid,
-    status: needsApproval ? 'pending' : 'accepted',
-    createdAt: serverTimestamp(),
-  });
-  if (!needsApproval && inviterIsAdmin) {
-    await joinGroupCore(conv.id, uid);
-    notify([uid], { type: 'group-added', title: 'Added to a group', body: `${store.me.displayName} added you to “${conv.group?.name}”`, link: 'groups', conversationId: conv.id, actorUid: store.uid });
-    return { direct: true };
-  }
-  notify([uid], { type: 'group-invite', title: 'Group invitation', body: `${store.me.displayName} invited you to “${conv.group?.name}”`, link: 'groups', conversationId: conv.id, actorUid: store.uid });
-  return { direct: false };
-}
-
-export async function loadGroupInvites() {
-  const [incoming, outgoing] = await Promise.all([
-    getDocs(query(collection(db(), 'groupInvitations'), where('toUid', '==', store.uid), where('status', '==', 'pending'))),
-    getDocs(query(collection(db(), 'groupInvitations'), where('fromUid', '==', store.uid), where('status', '==', 'pending'))),
-  ]);
-  store.groupInvites = incoming.docs.map(d => ({ id: d.id, ...d.data(), direction: 'in' }));
-  store.outgoingGroupInvites = outgoing.docs.map(d => ({ id: d.id, ...d.data(), direction: 'out' }));
-}
-
-async function joinGroupCore(convId, uid) {
-  const ref = doc(db(), 'conversations', convId);
-  await runTransaction(db(), async tx => {
-    const snap = await tx.get(ref);
-    if (!snap.exists()) throw new Error('Group not found.');
-    const conv = snap.data();
-    if (conv.members?.[uid]) return;
-    const participants = [...(conv.participants || []), uid];
-    const members = { ...(conv.members || {}) };
-    members[uid] = { role: 'member', joinedAt: Date.now() };
-    const unread = { ...(conv.unread || {}) };
-    unread[uid] = 0;
-    tx.update(ref, { participants, members, unread, updatedAt: serverTimestamp() });
-  });
-  await addSystemMessage(convId, `@${store.users.get(uid)?.username || 'someone'} joined the group`);
-}
-
-export async function acceptGroupInvite(invite) {
-  await updateDoc(doc(db(), 'groupInvitations', invite.id), { status: 'accepted', updatedAt: serverTimestamp() });
-  await joinGroupCore(invite.groupId, store.uid);
-  notify([invite.fromUid], { type: 'group-joined', title: 'Invitation accepted', body: `${store.me.displayName} joined “${invite.groupName}”`, link: 'groups', conversationId: invite.groupId, actorUid: store.uid });
-  await loadGroupInvites();
-}
-export async function declineGroupInvite(invite) {
-  await updateDoc(doc(db(), 'groupInvitations', invite.id), { status: 'declined', updatedAt: serverTimestamp() });
-  await loadGroupInvites();
-}
-
-export async function removeGroupMember(convId, uid) {
-  const ref = doc(db(), 'conversations', convId);
-  const conv = store.conversations.get(convId);
-  await runTransaction(db(), async tx => {
-    const snap = await tx.get(ref);
-    const data = snap.data();
-    const participants = (data.participants || []).filter(p => p !== uid);
-    const members = { ...(data.members || {}) };
-    delete members[uid];
-    const admins = (data.group?.admins || []).filter(a => a !== uid);
-    const unread = { ...(data.unread || {}) };
-    delete unread[uid];
-    tx.update(ref, { participants, members, unread, 'group.admins': admins, updatedAt: serverTimestamp() });
-  });
-  const uname = store.users.get(uid)?.username || 'a member';
-  await addSystemMessage(convId, `@${uname} was removed from the group`);
-  notify([uid], { type: 'group-removed', title: 'Removed from group', body: `You were removed from “${conv?.group?.name}”`, link: 'groups', conversationId: convId, actorUid: store.uid });
-}
-
-export async function leaveGroup(convId) {
-  const conv = store.conversations.get(convId);
-  const ref = doc(db(), 'conversations', convId);
-  await runTransaction(db(), async tx => {
-    const snap = await tx.get(ref);
-    const data = snap.data();
-    const participants = (data.participants || []).filter(p => p !== store.uid);
-    const members = { ...(data.members || {}) };
-    delete members[store.uid];
-    const admins = (data.group?.admins || []).filter(a => a !== store.uid);
-    const unread = { ...(data.unread || {}) };
-    delete unread[store.uid];
-    tx.update(ref, { participants, members, unread, 'group.admins': admins, updatedAt: serverTimestamp() });
-  });
-  await addSystemMessage(convId, `@${store.me.username} left the group`);
-  if (conv?.group?.ownerId === store.uid) {
-    const nextAdmin = Object.entries(conv.members || {}).find(([uid, m]) => uid !== store.uid && m.role !== 'member');
-    if (nextAdmin) await updateDoc(ref, { 'group.ownerId': nextAdmin[0], [`members.${nextAdmin[0]}.role`]: 'owner', updatedAt: serverTimestamp() });
-  }
-}
-
-// Recipients mark delivery as soon as their device processes a conversation update.
-export async function markConvDelivered(convId) {
-  try {
-    await updateDoc(doc(db(), 'conversations', convId), { [`deliveredAt.${store.uid}`]: serverTimestamp() });
-  } catch { /* rules-safe noop */ }
-}
-
-// Group join requests from the Discover page (deterministic invitation ids).
-export async function ensureJoinRequest(conv) {
-  if (conv.members?.[store.uid]) throw new Error('You are already a member of this group.');
-  const iid = inviteId(conv.id, store.uid);
-  const owner = conv.group?.ownerId;
-  if (!owner) throw new Error('This group cannot accept requests right now.');
-  await setDoc(doc(db(), 'groupInvitations', iid), {
-    id: iid, groupId: conv.id, groupName: conv.group?.name || 'a group',
-    fromUid: store.uid, toUid: owner, status: 'pending',
-    kind: 'join-request', createdAt: serverTimestamp(),
-  });
-  notify([owner], {
-    type: 'group-invite', title: 'Join request',
-    body: `${store.me.displayName} asked to join “${conv.group?.name}”`,
-    link: 'groups', conversationId: conv.id, actorUid: store.uid,
-  });
-}
-
-export async function acceptJoinRequest(invite) {
-  await updateDoc(doc(db(), 'groupInvitations', invite.id), { status: 'accepted', updatedAt: serverTimestamp() });
-  await joinGroupCore(invite.groupId, invite.fromUid);
-  notify([invite.fromUid], { type: 'group-joined', title: 'Join request approved', body: `You are now a member of “${invite.groupName}”`, link: 'groups', conversationId: invite.groupId, actorUid: store.uid });
-  await loadGroupInvites();
-}
-
-export async function declineJoinRequest(invite) {
-  await updateDoc(doc(db(), 'groupInvitations', invite.id), { status: 'declined', updatedAt: serverTimestamp() });
-  await loadGroupInvites();
-}
-
-// ---------- messages ----------
-export const messagesCol = (convId) => collection(db(), 'conversations', convId, 'messages');
-
-export async function addSystemMessage(convId, text) {
-  await addDoc(messagesCol(convId), {
-    senderId: store.uid, type: 'system', text, createdAt: serverTimestamp(),
-    reactions: {}, deliveredTo: [store.uid], readBy: [store.uid],
-  });
-}
-
-export async function sendMessage(convId, { type = 'text', text = '', media = null, gif = null, pollId = null, quizId = null, replyTo = null }) {
-  const conv = store.conversations.get(convId);
-  const participants = (conv?.participants || []).filter(p => p !== store.uid);
-  const payload = {
-    senderId: store.uid, type,
-    text: type === 'text' ? text.slice(0, 4000) : (text || '').slice(0, 1000),
-    createdAt: serverTimestamp(), reactions: {}, deliveredTo: [store.uid], readBy: [store.uid],
-    editedAt: null, deleted: false,
+    clientTime: Date.now(),
+    reactions: {},
+    ...(payload.mediaURL ? { mediaURL: payload.mediaURL } : {}),
+    ...(payload.mediaName ? { mediaName: payload.mediaName } : {}),
+    ...(payload.mediaSize ? { mediaSize: payload.mediaSize } : {}),
+    ...(payload.mediaDuration ? { mediaDuration: payload.mediaDuration } : {}),
+    ...(payload.mediaType ? { mediaType: payload.mediaType } : {}),
+    ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+    ...(payload.pollId ? { pollId: payload.pollId } : {}),
+    ...(payload.quizId ? { quizId: payload.quizId } : {}),
   };
-  if (media) payload.media = media;
-  if (gif) payload.gif = gif;
-  if (pollId) payload.pollId = pollId;
-  if (quizId) payload.quizId = quizId;
-  if (replyTo) {
-    payload.replyTo = {
-      id: replyTo.id, senderName: replyTo.senderName || '', senderId: replyTo.senderId,
-      text: (replyTo.text || '').slice(0, 140), type: replyTo.type || 'text',
-    };
-  }
-  const ref = await addDoc(messagesCol(convId), payload);
-  const previewText = type === 'text' ? payload.text : previewFor(type, text, media, gif);
-  const updates = {
-    updatedAt: serverTimestamp(),
-    lastMessage: { senderId: store.uid, text: previewText, type, createdAt: serverTimestamp(), mid: ref.id },
-  };
-  for (const p of participants) updates[`unread.${p}`] = increment(1);
-  await updateDoc(doc(db(), 'conversations', convId), updates);
-  return ref.id;
-}
+  await addDoc(msgRef, message);
 
-function previewFor(type, text, media, gif) {
-  switch (type) {
-    case 'image': return text ? `📷 ${text}` : '📷 Photo';
-    case 'video': return text ? `🎬 ${text}` : '🎬 Video';
-    case 'voice': return '🎤 Voice message';
-    case 'audio': return '🎵 Audio';
-    case 'file': return `📎 ${media?.name || 'File'}`;
-    case 'gif': return 'GIF';
-    case 'poll': return `📊 ${text}`;
-    case 'quiz': return `📝 ${text}`;
-    default: return text;
-  }
-}
+  const previewText = payload.type === 'poll' ? `📊 ${payload.text || 'Poll'}`
+    : payload.type === 'quiz' ? `🧠 ${payload.text || 'Quiz'}`
+    : payload.type === 'image' ? '📷 Photo'
+    : payload.type === 'video' ? '🎬 Video'
+    : payload.type === 'audio' ? '🎤 Voice message'
+    : payload.type === 'file' ? `📎 ${payload.mediaName || 'File'}`
+    : payload.type === 'gif' ? 'GIF'
+    : (payload.text || '');
 
-export function previewText(conv, myUid) {
-  const lm = conv.lastMessage;
-  if (!lm) return 'Say hello 👋';
-  if (lm.senderId === myUid) return `You: ${lm.text}`;
-  if (conv.type === 'group') {
-    const uname = store.users.get(lm.senderId)?.displayName || 'Someone';
-    return `${uname}: ${lm.text}`;
-  }
-  return lm.text;
-}
-
-// Subscribe with pagination. Returns unsubscribe + a loader for older pages.
-export function subscribeMessages(convId, { onReset, onChange }) {
-  const base = () => query(messagesCol(convId), orderBy('createdAt', 'desc'), fsLimit(store.messageLimit));
-  let firstSnap = true;
-  const unsub = safeOnSnapshot(base(), snap => {
-    const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
-    const last = snap.docs[snap.docs.length - 1];
-    onChange(msgs, {
-      loadingMore: async () => {
-        if (!last) return false;
-        const older = await getDocs(query(messagesCol(convId), orderBy('createdAt', 'desc'), startAfter(last), fsLimit(40)));
-        return older.size > 0;
-      },
-    });
-    if (firstSnap) { firstSnap = false; onReset?.(); }
-  }, err => console.warn('messages listener:', err.code));
-  return unsub;
-}
-
-export async function markConversationRead(convId, msgs) {
-  const batch = writeBatch(db());
-  let changed = false;
-  for (const m of msgs) {
-    if (m.senderId !== store.uid && !(m.readBy || []).includes(store.uid)) {
-      batch.update(doc(db(), 'conversations', convId, 'messages', m.id), {
-        readBy: arrayUnion(store.uid), deliveredTo: arrayUnion(store.uid),
-      });
-      changed = true;
-    }
-  }
-  batch.update(doc(db(), 'conversations', convId), { [`unread.${store.uid}`]: 0 });
-  await batch.commit().catch(() => {});
-  return changed;
-}
-
-export async function setTyping(convId, isTyping) {
-  const ref = doc(db(), 'conversations', convId, 'typing', store.uid);
-  if (isTyping) {
-    await setDoc(ref, { name: store.me.displayName, at: serverTimestamp() }, { merge: true });
+  let convData;
+  if (convSnapshot) {
+    convData = convSnapshot;
   } else {
-    await deleteDoc(ref).catch(() => {});
+    const s = await getDoc(convRef);
+    convData = s.exists() ? s.data() : null;
   }
+  const recipients = (convData?.participants || convData?.members || []).filter(u => u !== uid);
+
+  const patch = {
+    lastMessage: { text: previewText, senderId: uid, senderName: state.me.displayName, type: message.type, createdAt: Date.now() },
+    updatedAt: serverTimestamp(),
+    [`typing.${uid}`]: deleteField(),
+  };
+  recipients.forEach(r => { patch[`unread.${r}`] = increment(1); patch[`deliveredAt.${r}`] = 0; });
+
+  await updateDoc(convRef, patch);
+
+  /* Notify recipients who are away (no recent heartbeat). */
+  for (const r of recipients) {
+    try {
+      const u = await getUser(r);
+      const away = !u || !isRecentlyActive(u);
+      if (away) {
+        await createNotification({
+          uid: r,
+          type: convData?.type === 'group' ? 'group_message' : 'message',
+          title: convData?.type === 'group' ? `${convData?.name || 'Group'}` : `${state.me.displayName} (@${state.me.username})`,
+          body: `${state.me.displayName}: ${previewText}`,
+          link: `chat:${convId}`,
+          fromUid: uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
+        });
+      }
+    } catch { /* notification is best-effort */ }
+  }
+  return msgRef.id;
 }
 
-export function subscribeTyping(convId, cb) {
-  return safeOnSnapshot(collection(db(), 'conversations', convId, 'typing'), snap => {
-    const now = Date.now();
-    const entries = [];
-    snap.docs.forEach(d => {
-      const data = d.data();
-      if (d.id === store.uid) return;
-      const at = tsVal(data.at);
-      if (now - at < 7000 && at > 0) entries.push({ uid: d.id, name: data.name });
-    });
-    cb(entries);
-  }, () => {});
-}
-
-// Message actions --------------------------------------------------------------
-export async function reactToMessage(convId, mid, uid, emoji) {
-  const ref = doc(db(), 'conversations', convId, 'messages', mid);
-  await runTransaction(db(), async tx => {
-    const snap = await tx.get(ref);
-    const reactions = { ...(snap.data()?.reactions || {}) };
-    if (reactions[uid] === emoji) delete reactions[uid];
-    else reactions[uid] = emoji;
-    tx.update(ref, { reactions });
+export function watchMessages(convId, cb, pageSize = 30) {
+  const q = query(collection(db, 'conversations', convId, 'messages'), orderBy('createdAt', 'desc'), limit(pageSize));
+  let first = true;
+  const un = onSnapshot(q, snap => {
+    const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
+    cb(msgs, { first, hasMore: snap.docs.length === pageSize, oldest: snap.docs[snap.docs.length - 1] || null, snap });
+    first = false;
   });
+  return { un, loadMore: async (startAfterDoc, cb2) => {
+    const q2 = query(collection(db, 'conversations', convId, 'messages'), orderBy('createdAt', 'desc'), limit(pageSize), startAfter(startAfterDoc));
+    const s = await getDocs(q2);
+    cb2(s.docs.map(d => ({ id: d.id, ...d.data() })).reverse(), s.docs[s.docs.length - 1] || null);
+  } };
+}
+
+export async function markConvRead(convId, convData) {
+  const uid = state.user.uid;
+  const patch = {
+    [`readAt.${uid}`]: Date.now(),
+    [`deliveredAt.${uid}`]: Date.now(),
+    [`unread.${uid}`]: 0,
+  };
+  await updateDoc(doc(db, 'conversations', convId), patch);
+}
+export async function markConvDelivered(convId) {
+  const uid = state.user.uid;
+  await updateDoc(doc(db, 'conversations', convId), { [`deliveredAt.${uid}`]: Date.now() });
+}
+export async function setTyping(convId, on) {
+  const uid = state.user.uid;
+  try {
+    if (on) await updateDoc(doc(db, 'conversations', convId), { [`typing.${uid}`]: Date.now() + 4200 });
+    else await updateDoc(doc(db, 'conversations', convId), { [`typing.${uid}`]: deleteField() });
+  } catch { /* typing is best-effort */ }
 }
 
 export async function editMessage(convId, mid, text) {
-  await updateDoc(doc(db(), 'conversations', convId, 'messages', mid), { text: text.slice(0, 4000), editedAt: serverTimestamp() });
+  await updateDoc(doc(db, 'conversations', convId, 'messages', mid), { text, editedAt: serverTimestamp() });
 }
-
-export async function deleteMessage(convId, mid) {
-  await updateDoc(doc(db(), 'conversations', convId, 'messages', mid), { deleted: true, text: '', media: null, gif: null });
-}
-
-export async function reportMessage(convId, msg, reason) {
-  await reportContent({ targetType: 'message', targetId: `${convId}/${msg.id}`, reason });
-}
-
-// ---------- polls ----------
-export async function createPoll(convId, { question, options, multiple = false, anonymous = false, expiresHours = 0 }) {
-  const pollRef = await addDoc(collection(db(), 'polls'), {
-    conversationId: convId, question: question.slice(0, 240),
-    options: options.map(o => o.slice(0, 80)),
-    multiple, anonymous,
-    expiresAt: expiresHours > 0 ? new Date(Date.now() + expiresHours * 3600 * 1000) : null,
-    votes: {}, createdBy: store.uid, createdAt: serverTimestamp(), closed: false,
-  });
-  await sendMessage(convId, { type: 'poll', text: question, pollId: pollRef.id });
-  return pollRef.id;
-}
-
-export function subscribePoll(pollId, cb) {
-  return safeOnSnapshot(doc(db(), 'polls', pollId), snap => {
-    cb(snap.exists() ? { id: snap.id, ...snap.data() } : null);
+export async function deleteMessageForEveryone(convId, mid) {
+  await updateDoc(doc(db, 'conversations', convId, 'messages', mid), {
+    deleted: true, text: '', mediaURL: '', mediaName: '', deletedAt: serverTimestamp(),
   });
 }
+export async function deleteMessageForMe(convId, mid) {
+  const uid = state.user.uid;
+  await updateDoc(doc(db, 'conversations', convId, 'messages', mid), { deletedFor: arrayUnion(uid) });
+}
+export async function toggleReaction(convId, mid, emoji) {
+  const uid = state.user.uid;
+  const apply = (reactions) => updateDoc(doc(db, 'conversations', convId, 'messages', mid), { reactions });
+  await runTxOrFallback(
+    async tx => {
+      const ref = doc(db, 'conversations', convId, 'messages', mid);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const reactions = { ...(snap.data().reactions || {}) };
+      const arr = reactions[emoji] || [];
+      if (arr.includes(uid)) {
+        const next = arr.filter(x => x !== uid);
+        if (next.length) reactions[emoji] = next; else delete reactions[emoji];
+      } else {
+        reactions[emoji] = [...arr, uid];
+      }
+      tx.update(ref, { reactions });
+    },
+    async () => {
+      const snap = await getDoc(doc(db, 'conversations', convId, 'messages', mid));
+      if (!snap.exists()) return;
+      const reactions = { ...(snap.data().reactions || {}) };
+      const arr = reactions[emoji] || [];
+      if (arr.includes(uid)) {
+        const next = arr.filter(x => x !== uid);
+        if (next.length) reactions[emoji] = next; else delete reactions[emoji];
+      } else {
+        reactions[emoji] = [...arr, uid];
+      }
+      await apply(reactions);
+    }
+  );
+}
 
-export async function votePoll(pollId, optionIndexes, { multiple }) {
-  const ref = doc(db(), 'polls', pollId);
-  await runTransaction(db(), async tx => {
-    const snap = await tx.get(ref);
-    const poll = snap.data();
-    if (!poll || poll.closed) throw new Error('This poll is closed.');
-    if (poll.expiresAt?.toMillis && poll.expiresAt.toMillis() < Date.now()) throw new Error('This poll has expired.');
-    const votes = { ...(poll.votes || {}) };
-    if (!multiple) optionIndexes = [optionIndexes[0]];
-    votes[store.uid] = optionIndexes;
-    tx.update(ref, { votes });
+/* ── polls ─────────────────────────────────────────────────────────── */
+export async function createPoll(convId, convData, poll) {
+  const ref = await addDoc(collection(db, 'polls'), {
+    conversationId: convId,
+    createdBy: state.user.uid,
+    createdByName: state.me.displayName,
+    question: poll.question,
+    options: poll.options,
+    multiple: !!poll.multiple,
+    anonymous: !!poll.anonymous,
+    expiresAt: poll.expiresAt || null,
+    closed: false,
+    votes: {},
+    createdAt: serverTimestamp(),
   });
+  await sendMessage(convId, { type: 'poll', text: poll.question, pollId: ref.id }, convData);
+  return ref.id;
 }
-
-export async function closePoll(pollId) {
-  await updateDoc(doc(db(), 'polls', pollId), { closed: true });
+export function watchPoll(pollId, cb) {
+  return onSnapshot(doc(db, 'polls', pollId), s => cb(s.exists() ? { id: s.id, ...s.data() } : null));
 }
-
-// ---------- quizzes ----------
-export async function createQuiz(convId, quiz) {
-  const cleaned = {
-    ...quiz,
-    title: quiz.title.slice(0, 120),
-    description: (quiz.description || '').slice(0, 240),
-    questions: quiz.questions.map(q => ({ ...q, text: q.text.slice(0, 240), options: q.options.map(o => o.slice(0, 100)) })),
-    createdBy: store.uid, createdAt: serverTimestamp(),
+export async function votePoll(poll, optionIds) {
+  const uid = state.user.uid;
+  if (poll.closed || (poll.expiresAt && Date.now() > poll.expiresAt)) throw new Error('This poll has ended.');
+  const compute = (votes) => {
+    votes = { ...(votes || {}) };
+    if (poll.multiple) {
+      const prev = votes[uid] || [];
+      const next = prev.includes(optionIds[0]) ? prev.filter(x => x !== optionIds[0]) : [...prev, optionIds[0]];
+      if (next.length) votes[uid] = next; else delete votes[uid];
+    } else {
+      const prev = votes[uid] || [];
+      if (prev.length === 1 && prev[0] === optionIds[0]) delete votes[uid];
+      else votes[uid] = [optionIds[0]];
+    }
+    return votes;
   };
-  const quizRef = await addDoc(collection(db(), 'quizzes'), cleaned);
-  await sendMessage(convId, { type: 'quiz', text: quiz.title, quizId: quizRef.id });
-  return quizRef.id;
+  await runTxOrFallback(
+    async tx => {
+      const ref = doc(db, 'polls', poll.id);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Poll not found.');
+      if (snap.data().closed || (snap.data().expiresAt && Date.now() > snap.data().expiresAt)) throw new Error('This poll has ended.');
+      tx.update(ref, { votes: compute(snap.data().votes) });
+    },
+    async () => {
+      const snap = await getDoc(doc(db, 'polls', poll.id));
+      if (!snap.exists()) throw new Error('Poll not found.');
+      await updateDoc(doc(db, 'polls', poll.id), { votes: compute(snap.data().votes) });
+    }
+  );
+}
+export async function closePoll(pollId) {
+  await updateDoc(doc(db, 'polls', pollId), { closed: true });
 }
 
-export function subscribeQuiz(quizId, cb) {
-  return safeOnSnapshot(doc(db(), 'quizzes', quizId), snap => {
-    cb(snap.exists() ? { id: snap.id, ...snap.data() } : null);
+/* ── quizzes ───────────────────────────────────────────────────────── */
+export async function createQuiz(convId, convData, quiz) {
+  const ref = await addDoc(collection(db, 'quizzes'), {
+    conversationId: convId,
+    createdBy: state.user.uid,
+    createdByName: state.me.displayName,
+    title: quiz.title,
+    description: quiz.description || '',
+    timeLimitSec: quiz.timeLimitSec || 0,
+    showScores: quiz.showScores !== false,
+    questions: quiz.questions,
+    results: {},
+    createdAt: serverTimestamp(),
   });
+  await sendMessage(convId, {
+    type: 'quiz', text: quiz.title, quizId: ref.id,
+    quizMeta: { questions: quiz.questions.length, timeLimitSec: quiz.timeLimitSec || 0, description: quiz.description || '' },
+  }, convData);
+  return ref.id;
 }
-
-export async function submitQuizAttempt(quizId, conversationId, answers, score, total) {
-  const ref = doc(collection(db(), 'quizAttempts'));
-  await setDoc(ref, {
-    quizId, conversationId, uid: store.uid, answers,
-    score, total, completedAt: serverTimestamp(),
-  });
-  const quizDoc = await getDoc(doc(db(), 'quizzes', quizId));
-  const creator = quizDoc.data()?.createdBy;
-  if (creator && creator !== store.uid) {
-    notify([creator], { type: 'quiz-attempt', title: 'Quiz completed', body: `${store.me.displayName} scored ${score}/${total} on “${quizDoc.data()?.title}”`, link: null, conversationId, actorUid: store.uid });
+export function watchQuiz(quizId, cb) {
+  return onSnapshot(doc(db, 'quizzes', quizId), s => cb(s.exists() ? { id: s.id, ...s.data() } : null));
+}
+export async function submitQuiz(quiz, answers) {
+  const uid = state.user.uid;
+  let score = 0;
+  quiz.questions.forEach((q, i) => { if (answers[i] === q.correct) score++; });
+  const total = quiz.questions.length;
+  const result = { score, total, answers, completedAt: Date.now() };
+  /* Prefer the trusted cloud function when it's deployed; fall back to a
+     direct (rules-protected) write so the feature always works. */
+  try {
+    const { httpsCallable, functions } = await import('./firebase.js');
+    const call = httpsCallable(functions, 'submitQuizScore');
+    await call({ quizId: quiz.id, answers });
+  } catch {
+    await updateDoc(doc(db, 'quizzes', quiz.id), { [`results.${uid}`]: result });
   }
+  /* let the quiz author know */
+  if (quiz.createdBy !== uid) {
+    const pct = total ? Math.round((score / total) * 100) : 0;
+    await createNotification({
+      uid: quiz.createdBy, type: 'quiz', title: 'Quiz completed',
+      body: `${state.me.displayName} scored ${score}/${total} (${pct}%) on “${quiz.title}”.`,
+      link: `chat:${quiz.conversationId}`,
+      fromUid: uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
+    });
+  }
+  return result;
+}
+
+/* ── groups ────────────────────────────────────────────────────────── */
+export async function createGroup({ name, description, photoURL, memberProfiles = [], discoverable = false, joinApproval = true }) {
+  const uid = state.user.uid;
+  const members = [uid];
+  const invites = [];
+  for (const p of memberProfiles) {
+    if (p.uid === uid) continue;
+    if (p.settings?.requireGroupApproval === false) members.push(p.uid);
+    else invites.push(p);
+  }
+  const ref = await addDoc(collection(db, 'conversations'), {
+    type: 'group',
+    name,
+    description: description || '',
+    photoURL: photoURL || '',
+    ownerId: uid,
+    admins: [uid],
+    members,
+    discoverable: !!discoverable,
+    joinApproval: !!joinApproval,
+    createdAt: serverTimestamp(),
+    createdBy: uid,
+    unread: {}, readAt: {}, deliveredAt: {}, typing: {},
+    lastMessage: null, updatedAt: serverTimestamp(),
+  });
+
+  for (const p of invites) {
+    await addDoc(collection(db, 'groupInvitations'), {
+      groupId: ref.id, groupName: name, groupPhoto: photoURL || '',
+      from: uid, fromName: state.me.displayName, fromUsername: state.me.username,
+      to: p.uid, kind: 'invite', status: 'pending', createdAt: serverTimestamp(),
+    });
+    await createNotification({
+      uid: p.uid, type: 'group_invite', title: 'Group invitation',
+      body: `${state.me.displayName} invited you to join “${name}”.`,
+      link: 'groups', fromUid: uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
+    });
+  }
+  for (const m of members) {
+    if (m === uid) continue;
+    await createNotification({
+      uid: m, type: 'group_add', title: 'Added to a group',
+      body: `${state.me.displayName} added you to “${name}”.`,
+      link: 'groups', fromUid: uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
+    });
+  }
+  await addDoc(collection(db, 'conversations', ref.id, 'messages'), {
+    senderId: uid, senderName: state.me.displayName, type: 'system',
+    text: `${state.me.displayName} created the group “${name}”.`,
+    createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+  });
   return ref.id;
 }
 
-export function subscribeQuizAttempts(quizId, cb) {
-  return safeOnSnapshot(query(collection(db(), 'quizAttempts'), where('quizId', '==', quizId), orderBy('completedAt', 'desc'), fsLimit(50)), snap => {
-    cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+export function watchGroupInvitations(cb) {
+  const q = query(collection(db, 'groupInvitations'), where('to', '==', state.user.uid), where('status', '==', 'pending'));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() })))));
+}
+
+export async function respondGroupInvite(inv, accept) {
+  if (accept) {
+    await runTxOrFallback(
+      async tx => {
+        tx.update(doc(db, 'groupInvitations', inv.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        tx.update(doc(db, 'conversations', inv.groupId), {
+          members: arrayUnion(state.user.uid),
+          [`readAt.${state.user.uid}`]: Date.now(),
+          [`unread.${state.user.uid}`]: 0,
+        });
+      },
+      async () => {
+        await updateDoc(doc(db, 'groupInvitations', inv.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        await updateDoc(doc(db, 'conversations', inv.groupId), {
+          members: arrayUnion(state.user.uid),
+          [`readAt.${state.user.uid}`]: Date.now(),
+          [`unread.${state.user.uid}`]: 0,
+        });
+      }
+    );
+    await addDoc(collection(db, 'conversations', inv.groupId, 'messages'), {
+      senderId: state.user.uid, senderName: state.me.displayName, type: 'system',
+      text: `${state.me.displayName} joined the group.`,
+      createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+    });
+    await createNotification({
+      uid: inv.from, type: 'group_accept', title: 'Invitation accepted',
+      body: `${state.me.displayName} joined “${inv.groupName}”.`,
+      link: `chat:${inv.groupId}`, fromUid: state.user.uid, fromName: state.me.displayName,
+    });
+  } else {
+    await updateDoc(doc(db, 'groupInvitations', inv.id), { status: 'declined', updatedAt: serverTimestamp() });
+  }
+}
+
+export async function requestToJoinGroup(group) {
+  await addDoc(collection(db, 'groupInvitations'), {
+    groupId: group.id, groupName: group.name, groupPhoto: group.photoURL || '',
+    from: state.user.uid, fromName: state.me.displayName, fromUsername: state.me.username,
+    to: group.ownerId, kind: 'joinRequest', status: 'pending', createdAt: serverTimestamp(),
+  });
+  await createNotification({
+    uid: group.ownerId, type: 'group_join_request', title: 'Join request',
+    body: `${state.me.displayName} (@${state.me.username}) asked to join “${group.name}”.`,
+    link: 'groups', fromUid: state.user.uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
   });
 }
 
-// ---------- device cleanup ----------
-export function stopAllListeners() {
-  for (const unsub of store.listeners.values()) { try { unsub(); } catch { /* noop */ } }
-  store.listeners.clear();
+export async function respondJoinRequest(req, accept) {
+  if (accept) {
+    const profile = await getUserByUsername(req.fromUsername);
+    if (!profile) throw new Error('User not found.');
+    await runTxOrFallback(
+      async tx => {
+        tx.update(doc(db, 'groupInvitations', req.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        tx.update(doc(db, 'conversations', req.groupId), { members: arrayUnion(profile.uid) });
+      },
+      async () => {
+        await updateDoc(doc(db, 'groupInvitations', req.id), { status: 'accepted', updatedAt: serverTimestamp() });
+        await updateDoc(doc(db, 'conversations', req.groupId), { members: arrayUnion(profile.uid) });
+      }
+    );
+    await addDoc(collection(db, 'conversations', req.groupId, 'messages'), {
+      senderId: profile.uid, senderName: profile.displayName, type: 'system',
+      text: `${profile.displayName} joined the group.`,
+      createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+    });
+    await createNotification({
+      uid: profile.uid, type: 'group_add', title: 'Request approved',
+      body: `Your request to join “${req.groupName}” was approved.`,
+      link: `chat:${req.groupId}`, fromUid: state.user.uid, fromName: state.me.displayName,
+    });
+  } else {
+    await updateDoc(doc(db, 'groupInvitations', req.id), { status: 'declined', updatedAt: serverTimestamp() });
+  }
+}
+
+export async function deleteGroup(group) {
+  await deleteDoc(doc(db, 'conversations', group.id));
+}
+
+export async function joinPublicGroup(group) {
+  await updateDoc(doc(db, 'conversations', group.id), {
+    members: arrayUnion(state.user.uid),
+    [`readAt.${state.user.uid}`]: Date.now(),
+    [`unread.${state.user.uid}`]: 0,
+  });
+  await addDoc(collection(db, 'conversations', group.id, 'messages'), {
+    senderId: state.user.uid, senderName: state.me.displayName, type: 'system',
+    text: `${state.me.displayName} joined the group.`,
+    createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+  });
+}
+
+export async function addMembersDirect(group, profiles) {
+  const uids = profiles.map(p => p.uid);
+  await updateDoc(doc(db, 'conversations', group.id), { members: arrayUnion(...uids) });
+  await addDoc(collection(db, 'conversations', group.id, 'messages'), {
+    senderId: state.user.uid, senderName: state.me.displayName, type: 'system',
+    text: `${profiles.map(p => p.displayName).join(', ')} ${profiles.length > 1 ? 'were' : 'was'} added by ${state.me.displayName}.`,
+    createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+  });
+  for (const p of profiles) {
+    await createNotification({
+      uid: p.uid, type: 'group_add', title: 'Added to a group',
+      body: `${state.me.displayName} added you to “${group.name}”.`,
+      link: `chat:${group.id}`, fromUid: state.user.uid, fromName: state.me.displayName,
+    });
+  }
+}
+export async function inviteMember(group, profile) {
+  const dup = await getDocs(query(collection(db, 'groupInvitations'),
+    where('groupId', '==', group.id), where('to', '==', profile.uid), where('status', '==', 'pending'), limit(1)));
+  if (!dup.empty) throw new Error('Already invited.');
+  await addDoc(collection(db, 'groupInvitations'), {
+    groupId: group.id, groupName: group.name, groupPhoto: group.photoURL || '',
+    from: state.user.uid, fromName: state.me.displayName, fromUsername: state.me.username,
+    to: profile.uid, kind: 'invite', status: 'pending', createdAt: serverTimestamp(),
+  });
+  await createNotification({
+    uid: profile.uid, type: 'group_invite', title: 'Group invitation',
+    body: `${state.me.displayName} invited you to join “${group.name}”.`,
+    link: 'groups', fromUid: state.user.uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
+  });
+}
+
+export async function leaveGroup(group) {
+  const uid = state.user.uid;
+  const members = (group.members || []).filter(m => m !== uid);
+  const admins = (group.admins || []).filter(a => a !== uid);
+  if (group.ownerId === uid && members.length) {
+    const nextOwner = admins[0] || members[0];
+    await updateDoc(doc(db, 'conversations', group.id), {
+      members, admins, ownerId: nextOwner,
+      [`unread.${uid}`]: deleteField(), [`readAt.${uid}`]: deleteField(), [`typing.${uid}`]: deleteField(),
+    });
+    await addDoc(collection(db, 'conversations', group.id, 'messages'), {
+      senderId: uid, senderName: state.me.displayName, type: 'system',
+      text: `${state.me.displayName} left the group.`,
+      createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+    });
+  } else if (members.length === 0) {
+    await deleteDoc(doc(db, 'conversations', group.id));
+  } else {
+    await updateDoc(doc(db, 'conversations', group.id), {
+      members, admins,
+      [`unread.${uid}`]: deleteField(), [`readAt.${uid}`]: deleteField(), [`typing.${uid}`]: deleteField(),
+    });
+    await addDoc(collection(db, 'conversations', group.id, 'messages'), {
+      senderId: uid, senderName: state.me.displayName, type: 'system',
+      text: `${state.me.displayName} left the group.`,
+      createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+    });
+  }
+}
+
+export async function removeMember(group, uid) {
+  const members = (group.members || []).filter(m => m !== uid);
+  const admins = (group.admins || []).filter(a => a !== uid);
+  const u = await getUser(uid);
+  await updateDoc(doc(db, 'conversations', group.id), {
+    members, admins,
+    [`unread.${uid}`]: deleteField(), [`readAt.${uid}`]: deleteField(), [`typing.${uid}`]: deleteField(),
+  });
+  await addDoc(collection(db, 'conversations', group.id, 'messages'), {
+    senderId: state.user.uid, senderName: state.me.displayName, type: 'system',
+    text: `${u?.displayName || 'A member'} was removed by ${state.me.displayName}.`,
+    createdAt: serverTimestamp(), clientTime: Date.now(), reactions: {},
+  });
+  await createNotification({
+    uid, type: 'group_remove', title: 'Removed from group',
+    body: `You were removed from “${group.name}”.`, link: 'groups', fromUid: state.user.uid, fromName: state.me.displayName,
+  });
+}
+export async function setAdmin(group, uid, make) {
+  if (make) await updateDoc(doc(db, 'conversations', group.id), { admins: arrayUnion(uid) });
+  else await updateDoc(doc(db, 'conversations', group.id), { admins: arrayRemove(uid) });
+}
+export async function updateGroupInfo(group, patch) {
+  await updateDoc(doc(db, 'conversations', group.id), patch);
+}
+
+/* ── account deletion ──────────────────────────────────────────────── */
+export async function deleteMyAccount() {
+  const uid = state.user.uid;
+  /* remove username reservation + profile + settings */
+  if (state.me?.usernameLower) {
+    const r = doc(db, 'usernames', state.me.usernameLower);
+    const s = await getDoc(r);
+    if (s.exists() && s.data().uid === uid) await deleteDoc(r);
+  }
+  const myDms = await getDocs(query(collection(db, 'conversations'), where('participants', 'array-contains', uid)));
+  for (const d of myDms.docs) {
+    const members = (d.data().participants || []).filter(m => m !== uid);
+    if (members.length === 0) await deleteDoc(d.ref);
+    else await updateDoc(d.ref, { participants: members });
+  }
+  const myGroups = await getDocs(query(collection(db, 'conversations'), where('members', 'array-contains', uid)));
+  for (const d of myGroups.docs) {
+    const g = d.data();
+    if (g.type !== 'group') continue;
+    const members = (g.members || []).filter(m => m !== uid);
+    const admins = (g.admins || []).filter(a => a !== uid);
+    if (members.length === 0 || (g.ownerId === uid && admins.length === 0)) await deleteDoc(d.ref);
+    else await updateDoc(d.ref, { members, admins, ...(g.ownerId === uid ? { ownerId: admins[0] || members[0] } : {}) });
+  }
+  const myNotifs = await getDocs(query(collection(db, 'notifications'), where('uid', '==', uid)));
+  for (const d of myNotifs.docs) await deleteDoc(d.ref);
+  const myTokens = await getDocs(query(collection(db, 'deviceTokens'), where('uid', '==', uid)));
+  for (const d of myTokens.docs) await deleteDoc(d.ref);
+  await deleteDoc(doc(db, 'userSettings', uid)).catch(() => {});
+  const myFriends = await getDocs(query(collection(db, 'friendships'), where('users', 'array-contains', uid)));
+  for (const d of myFriends.docs) await deleteDoc(d.ref);
+  const myReqs = await getDocs(query(collection(db, 'friendRequests'), where('from', '==', uid)));
+  const myReqs2 = await getDocs(query(collection(db, 'friendRequests'), where('to', '==', uid)));
+  for (const d of [...myReqs.docs, ...myReqs2.docs]) await deleteDoc(d.ref);
+  const myInvites = await getDocs(query(collection(db, 'groupInvitations'), where('to', '==', uid)));
+  const myInvites2 = await getDocs(query(collection(db, 'groupInvitations'), where('from', '==', uid)));
+  for (const d of [...myInvites.docs, ...myInvites2.docs]) await deleteDoc(d.ref);
+  await deleteDoc(doc(db, 'users', uid));
 }

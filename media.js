@@ -1,233 +1,224 @@
-// GeeChat — media handling: validated uploads with live progress and cancel,
-// responsive image preparation, voice recording.
-import { MEDIA_BASE, MEDIA_UPLOAD_PRESET, LIMITS } from './firebase.js';
-import { el, qs, fmtSize, toast } from './ui.js';
+/* GeeChat — media.js
+   Media pipeline: validated uploads with live progress + cancel,
+   voice recording, and GIF discovery via the KLIPY API. */
 
-// ---------- validation ----------
-export const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif'];
-export const VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime', 'video/3gpp'];
-export const AUDIO_TYPES = ['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/webm', 'audio/wav'];
-const DOC_TYPES = [
-  'application/pdf', 'application/zip', 'text/plain', 'text/csv', 'text/markdown',
-  'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-];
+import { state, bus } from './store.js';
+import { $, toast, esc, fmtBytes, renderIcons } from './ui.js';
+
+/* ── Configuration (owner-adjustable) ──────────────────────────────── */
+export const CLOUDINARY_CLOUD_NAME = "l5inkfvz";
+export const CLOUDINARY_UPLOAD_PRESET = "GeeChat";
+
+export const LIMITS = {
+  image: { maxMB: 10, mimes: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/heic'] },
+  video: { maxMB: 60, mimes: ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska'] },
+  audio: { maxMB: 20, mimes: ['audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/aac'] },
+  file: { maxMB: 15, mimes: ['application/pdf', 'text/plain', 'application/zip', 'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/vnd.ms-excel', 'application/vnd.ms-powerpoint'] },
+};
+
+function endpointFor(kind) {
+  const base = `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}`;
+  if (kind === 'image') return `${base}/image/upload`;
+  if (kind === 'video' || kind === 'audio') return `${base}/video/upload`;
+  return `${base}/raw/upload`;
+}
 
 export function validateFile(file, kind) {
-  const map = {
-    image: { types: IMAGE_TYPES, size: LIMITS.image, label: 'Image' },
-    video: { types: VIDEO_TYPES, size: LIMITS.video, label: 'Video' },
-    audio: { types: AUDIO_TYPES, size: LIMITS.audio, label: 'Audio' },
-    file: { types: null, size: LIMITS.file, label: 'File' }, // documents: broad whitelist below
-  };
-  const rule = map[kind] || map.file;
-  if (rule.types && !rule.types.includes(file.type) && !file.type.startsWith(`${kind}/`)) {
-    throw new Error(`Unsupported ${rule.label.toLowerCase()} format (${file.type || 'unknown'}).`);
+  const rule = LIMITS[kind];
+  if (!rule) return 'Unsupported file type.';
+  if (file.size > rule.maxMB * 1048576) return `File is too large — maximum ${rule.maxMB} MB.`;
+  if (rule.mimes.length && file.type && !rule.mimes.includes(file.type)) {
+    /* some browsers report empty/odd mime types; accept by extension fallback */
+    const ext = file.name?.split('.').pop()?.toLowerCase();
+    const okExts = { image: 'jpg jpeg png gif webp heic', video: 'mp4 webm mov mkv', audio: 'webm mp4 mpeg ogg wav aac m4a',
+      file: 'pdf txt zip doc docx xls xlsx ppt pptx' };
+    if (!file.type || !okExts[kind].includes(ext || '')) return `That ${kind} format isn't supported.`;
   }
-  if (kind === 'file' && file.type && !DOC_TYPES.includes(file.type) && !/^image\//.test(file.type) && !/^video\//.test(file.type) && !/^audio\//.test(file.type)) {
-    throw new Error('This document type is not supported.');
+  return null;
+}
+
+/* ── Core upload (XHR for progress + cancellation) ──────────────────── */
+export function uploadToCloud(file, kind, { folder = 'geechat', onProgress, signalId } = {}) {
+  return new Promise((resolve, reject) => {
+    const err = validateFile(file, kind);
+    if (err) return reject(new Error(err));
+
+    const xhr = new XMLHttpRequest();
+    if (signalId) activeUploads.set(signalId, xhr);
+
+    const fd = new FormData();
+    fd.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
+    fd.append('folder', folder);
+    fd.append('file', file);
+
+    xhr.open('POST', endpointFor(kind));
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+    xhr.onerror = () => { activeUploads.delete(signalId); reject(new Error('Network error during upload — check your connection.')); };
+    xhr.onabort = () => { activeUploads.delete(signalId); reject(new Error('Upload cancelled.')); };
+    xhr.onload = () => {
+      activeUploads.delete(signalId);
+      try {
+        const res = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300 && res.secure_url) {
+          resolve({
+            secure_url: res.secure_url,
+            public_id: res.public_id,
+            resource_type: res.resource_type || kind,
+            format: res.format || '',
+            bytes: res.bytes || file.size,
+            duration: res.duration || null,
+            original: file,
+          });
+        } else {
+          reject(new Error(res?.error?.message || `Upload failed (${xhr.status}).`));
+        }
+      } catch {
+        reject(new Error('Upload failed — unexpected server response.'));
+      }
+    };
+    xhr.send(fd);
+  });
+}
+
+const activeUploads = new Map();
+export function cancelUpload(signalId) {
+  const xhr = activeUploads.get(signalId);
+  if (xhr) xhr.abort();
+}
+
+/* ── Kind detection + friendly wrappers ────────────────────────────── */
+export function detectKind(file) {
+  if (file.type.startsWith('image/')) return 'image';
+  if (file.type.startsWith('video/')) return 'video';
+  if (file.type.startsWith('audio/')) return 'audio';
+  return 'file';
+}
+
+export async function uploadImageFile(file, nameFn, onProgress) {
+  return uploadToCloud(file, 'image', { onProgress });
+}
+export async function uploadAny(file, onProgress, signalId) {
+  const kind = detectKind(file);
+  return { kind, result: await uploadToCloud(file, kind, { onProgress, signalId }) };
+}
+
+/* Optimised delivery URLs for images (original kept in message record). */
+export function imgThumb(url, w = 640) {
+  return url ? url.replace('/upload/', `/upload/f_auto,q_auto,w_${w}/`) : url;
+}
+
+/* ── Voice recording ───────────────────────────────────────────────── */
+let recorder = null, chunks = [], recStream = null, recStart = 0, recTimer = null;
+
+export async function startRecording(onTick) {
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    throw new Error('Voice messages aren\'t supported by this browser.');
   }
-  if (file.size > rule.size) throw new Error(`${rule.label} is too large — the limit is ${fmtSize(rule.size)}.`);
-  if (file.size === 0) throw new Error('That file is empty.');
+  recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(m => MediaRecorder.isTypeSupported(m)) || '';
+  recorder = new MediaRecorder(recStream, mime ? { mimeType: mime } : undefined);
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.start(250);
+  recStart = Date.now();
+  recTimer = setInterval(() => onTick?.(Date.now() - recStart), 200);
   return true;
 }
 
-// Downscale large images in the browser for faster uploads and delivery.
-export function prepareImage(file, maxDim = 1920, quality = 0.86) {
-  return new Promise((resolve) => {
-    if (!IMAGE_TYPES.includes(file.type) || file.type === 'image/gif') return resolve(file);
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      if (scale === 1 && file.size < 1.5 * 1024 * 1024) return resolve(file);
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob(blob => resolve(blob || file), 'image/jpeg', quality);
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
-    img.src = url;
-  });
-}
-
-// Cloudinary square-crop URLs for avatars / thumbnails (responsive delivery).
-export function sizedUrl(url, size) {
-  if (!url || !url.includes('/upload/')) return url;
-  return url.replace('/upload/', `/upload/f_auto,q_auto,w_${size},h_${size},c_fill/`);
-}
-export function fluidUrl(url) {
-  if (!url || !url.includes('/upload/')) return url;
-  return url.replace('/upload/', '/upload/f_auto,q_auto/');
-}
-
-// ---------- upload ----------
-// Real XHR upload with progress events and cancellation. Resolves with the
-// delivery metadata only after the service confirms the upload.
-export function uploadMedia(file, { kind = 'file', onProgress = null } = {}) {
-  return new Promise((resolve, reject) => {
-    let prepared = file;
-    const proceed = () => {
-      const resourceType = ['image', 'video'].includes(kind) ? kind : 'auto';
-      const endpoint = `${MEDIA_BASE}/${resourceType}/upload`;
-      const form = new FormData();
-      form.append('file', prepared);
-      form.append('upload_preset', MEDIA_UPLOAD_PRESET);
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', endpoint, true);
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
-      };
-      xhr.onload = () => {
-        try {
-          const res = JSON.parse(xhr.responseText);
-          if (xhr.status >= 200 && xhr.status < 300 && res.secure_url) {
-            resolve({
-              url: res.secure_url,
-              name: file.name || `${kind}-${Date.now()}`,
-              size: file.size,
-              mime: file.type || res.format && `${resourceType}/${res.format}` || kind,
-              width: res.width || null,
-              height: res.height || null,
-              duration: res.duration ? Math.round(res.duration) : null,
-              bytes: res.bytes,
-            });
-          } else {
-            reject(new Error(res?.error?.message || 'The upload was rejected. Please try again.'));
-          }
-        } catch { reject(new Error('Unexpected upload response.')); }
-      };
-      xhr.onerror = () => reject(new Error('Network error during upload.'));
-      xhr.onabort = () => reject(Object.assign(new Error('Upload cancelled'), { cancelled: true }));
-      xhr.send(form);
-      currentUploads.add(xhr);
-    };
-    if (kind === 'image') prepareImage(file).then(img => { prepared = img; proceed(); });
-    else proceed();
-  });
-}
-const currentUploads = new Set();
-export function cancelAllUploads() {
-  for (const xhr of currentUploads) xhr.abort();
-  currentUploads.clear();
-}
-
-// ---------- pickers ----------
-export function pickFile(accept, { capture } = {}) {
+export async function stopRecording(cancel = false) {
   return new Promise(resolve => {
-    const input = qs('#hiddenFileInput');
-    input.value = '';
-    input.accept = accept || '';
-    if (capture) input.setAttribute('capture', capture); else input.removeAttribute('capture');
-    input.onchange = () => resolve(input.files[0] || null);
-    input.click();
+    clearInterval(recTimer);
+    const ms = Date.now() - recStart;
+    if (!recorder || recorder.state === 'inactive') return resolve(null);
+    recorder.onstop = () => {
+      recStream?.getTracks().forEach(t => t.stop());
+      const blob = cancel || ms < 700 ? null : new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+      const ext = (recorder.mimeType || '').includes('mp4') ? 'm4a' : 'webm';
+      recorder = null; recStream = null;
+      resolve(blob ? { blob, ms, ext } : null);
+    };
+    cancel ? recorder.stop() : recorder.stop();
   });
 }
+export function recordingDuration() { return Date.now() - recStart; }
 
-// Generic upload progress bubble appended into the message stream.
-export function makeProgressBubble(typeLabel, onCancel) {
-  const bar = el('i');
-  const bubble = el('div', { class: 'msg out' },
-    el('div', { class: 'msg-body' },
-      el('div', { class: 'bubble' },
-        el('div', { class: 'm-upload' },
-          el('span', { text: `${typeLabel}` }),
-          el('div', { class: 'bar' }, bar),
-          el('button', { class: 'icon-btn plain', 'aria-label': 'Cancel upload', onclick: () => onCancel?.() }, el('span', { text: '✕' })),
-        ),
-      ),
-    ),
-  );
-  return {
-    node: bubble,
-    set(pct) { bar.style.width = `${pct}%`; },
-    remove() { bubble.remove(); },
-  };
-}
-
-// ---------- voice recorder ----------
-export class VoiceRecorder {
-  constructor() {
-    this.stream = null;
-    this.recorder = null;
-    this.chunks = [];
-    this.startedAt = 0;
-    this.mimeType = '';
-  }
-  async start() {
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('Recording is not supported by this browser.');
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const candidateTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
-    this.mimeType = candidateTypes.find(t => MediaRecorder.isTypeSupported?.(t)) || '';
-    this.recorder = new MediaRecorder(this.stream, this.mimeType ? { mimeType: this.mimeType } : undefined);
-    this.chunks = [];
-    this.recorder.ondataavailable = e => { if (e.data.size) this.chunks.push(e.data); };
-    this.recorder.start(250);
-    this.startedAt = Date.now();
-  }
-  get durationSec() { return (Date.now() - this.startedAt) / 1000; }
-  async stop(cancel = false) {
-    if (!this.recorder) return null;
-    const done = new Promise(resolve => { this.recorder.onstop = resolve; });
-    this.recorder.stop();
-    await done;
-    this.stream?.getTracks().forEach(t => t.stop());
-    const duration = Math.max(1, Math.round(this.durationSec));
-    if (cancel || this.chunks.length === 0) return null;
-    const blob = new Blob(this.chunks, { type: this.mimeType || 'audio/webm' });
-    if (duration < 1) return null;
-    return new File([blob], `voice-${Date.now()}.webm`, { type: blob.type });
-  }
-}
-
-// Voice playback widget with waveform bars and progress.
-export function buildVoicePlayer(url, durationSec) {
-  const audio = new Audio(url);
-  audio.preload = 'metadata';
-  const total = durationSec || 0;
-  const timeLbl = el('span', { class: 'voice-time', text: fmtDuration(total) });
-  const playBtn = el('button', { class: 'voice-play', 'aria-label': 'Play voice message' });
-  let bars = [];
-  const wave = el('div', { class: 'voice-wave' });
-  const BAR_COUNT = 28;
-  let seed = 7;
-  const rand = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
-  for (let i = 0; i < BAR_COUNT; i++) {
-    const h = 6 + rand() * 16;
-    bars.push(el('i', { style: `height:${h}px` }));
-  }
-  wave.append(...bars);
-  const track = el('div', { class: 'voice-track' }, wave);
-
-  const setPlaying = (playing) => {
-    playBtn.innerHTML = '';
-    playBtn.append(el('span', { class: 'ic-16', text: playing ? '❚❚' : '▶' }));
-  };
-  setPlaying(false);
-
-  const markProgress = () => {
-    const played = audio.duration && audio.currentTime ? audio.currentTime / audio.duration : 0;
-    const idx = Math.floor(played * BAR_COUNT);
-    bars.forEach((b, i) => b.classList.toggle('played', i < idx));
-    timeLbl.textContent = fmtDuration(audio.currentTime || 0);
-  };
-
-  playBtn.addEventListener('click', () => {
-    if (audio.paused) { audio.play().catch(() => toast('Playback error', 'Could not play this recording.', { error: true })); }
-    else audio.pause();
+/* ── File pickers ──────────────────────────────────────────────────── */
+export function pickFile(accept, cb) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = accept;
+  inp.style.display = 'none';
+  document.body.appendChild(inp);
+  inp.addEventListener('change', () => {
+    const f = inp.files?.[0];
+    if (f) cb(f);
+    inp.remove();
   });
-  track.addEventListener('click', (e) => {
-    const r = track.getBoundingClientRect();
-    if (audio.duration) audio.currentTime = ((e.clientX - r.left) / r.width) * audio.duration;
-  });
-  audio.addEventListener('play', () => setPlaying(true));
-  audio.addEventListener('pause', () => setPlaying(false));
-  audio.addEventListener('ended', () => { setPlaying(false); markProgress(); });
-  audio.addEventListener('timeupdate', markProgress);
-  audio.addEventListener('loadedmetadata', () => { timeLbl.textContent = fmtDuration(audio.duration); });
-
-  return el('div', { class: 'voice' }, playBtn, track, timeLbl);
+  inp.click();
 }
+
+/* ── GIF discovery (KLIPY) ─────────────────────────────────────────── */
+/* Deployment note: set the key below once the GIF service credential is
+   provisioned (Console → app settings). Without a key the picker explains
+   itself instead of pretending to search. */
+export const KLIPY_API_KEY = "";      // ← supplied by the application owner
+const KLIPY_BASE = 'https://api.klipy.com/api/v1';
+const GIF_RECENT_KEY = 'geechat.gif.recents';
+
+export function gifRecents() {
+  try { return JSON.parse(localStorage.getItem(GIF_RECENT_KEY)) || []; } catch { return []; }
+}
+export function pushGifRecent(gif) {
+  if (!gif?.url) return;
+  const list = gifRecents().filter(g => g.url !== gif.url);
+  list.unshift(gif);
+  try { localStorage.setItem(GIF_RECENT_KEY, JSON.stringify(list.slice(0, 12))); } catch { /* ignore */ }
+}
+
+async function klipyFetch(path, params = {}) {
+  const url = new URL(`${KLIPY_BASE}/${encodeURIComponent(KLIPY_API_KEY)}${path}`);
+  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  const res = await fetch(url.toString());
+  if (!res.ok) throw new Error(`GIF service responded ${res.status}`);
+  return res.json();
+}
+
+/* Defensive extraction: KLIPY payloads nest result lists a level or two deep. */
+function extractGifs(payload) {
+  const out = [];
+  const visit = node => {
+    if (!node || out.length > 48) return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (typeof node === 'object') {
+      const url = node.url || node.webp || node.gif || node?.images?.medium?.url || node?.images?.original?.url || node?.file?.url;
+      const thumb = node?.thumbnail?.url || node?.images?.thumbnail?.url || node?.preview?.url || url;
+      const w = node.width || node?.images?.medium?.width || 200;
+      const h = node.height || node?.images?.medium?.height || 200;
+      if (typeof url === 'string' && /^(https?:)?\/\//.test(url)) {
+        out.push({ url, thumb: thumb || url, w: +w || 200, h: +h || 200 });
+        return;
+      }
+      Object.values(node).forEach(visit);
+    }
+  };
+  visit(payload);
+  return out;
+}
+
+export async function gifTrending() {
+  if (!KLIPY_API_KEY) throw new Error('not-configured');
+  return extractGifs(await klipyFetch('/gifs/trending', { per_page: '32' }));
+}
+export async function gifSearch(q) {
+  if (!KLIPY_API_KEY) throw new Error('not-configured');
+  return extractGifs(await klipyFetch('/gifs/search', { q, per_page: '32' }));
+}
+export function gifConfigured() { return Boolean(KLIPY_API_KEY); }

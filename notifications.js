@@ -1,151 +1,238 @@
-// GeeChat — notifications: in-app centre, sounds, and web push registration.
-import { store, subscribeNotifications, markNotificationsRead, markNotificationRead, saveDeviceToken, removeDeviceToken } from './database.js';
+/* GeeChat — notifications.js
+   In-app notifications page + background push (web push) plumbing,
+   notification sounds and per-category sound settings. */
+
+import {
+  state, bus,
+} from './store.js';
+import {
+  markNotificationRead, markAllNotificationsRead, saveSettings,
+} from './database.js';
 import { VAPID_PUBLIC_KEY } from './firebase.js';
-import { el, qs, icon, avatarEl, toast, playChime, timeAgo, hydrateIcons } from './ui.js';
+import {
+  $, $$, esc, icon, renderIcons, emptyState, toast, avatarHTML, timeAgoShort,
+} from './ui.js';
 
-let currentToken = null;
-let lastNotifId = null;
+let selected = null;
 
-export function initNotifications({ onUnreadChange, go } = {}) {
-  subscribeNotifications(list => {
-    const unread = list.filter(n => !n.read).length;
-    onUnreadChange?.(unread);
-    // Foreground alert for genuinely new items
-    const newest = list[0];
-    if (newest && lastNotifId && newest.id !== lastNotifId && newest.createdAt?.toMillis() > Date.now() - 20000) {
-      if (shouldChimeFor(newest.type)) playChime('pop');
-      if (document.visibilityState === 'visible') {
-        toast(newest.title, newest.body, { icon: notifIcon(newest.type), timeout: 5000 });
-      }
+export function render() {
+  selected = null;
+  renderMid();
+  renderWorkspace();
+}
+
+export function renderMid() {
+  const mid = $('#midPanel');
+  const items = state.notifs || [];
+  const unread = items.filter(n => !n.read).length;
+
+  mid.innerHTML = `
+    <div class="mid-head">
+      <div class="mid-topline">
+        <h2 class="mid-title">Notifications</h2>
+        <button class="icon-btn" data-mark-all title="Mark all as read" ${unread ? '' : 'disabled'}>${icon('check-check')}</button>
+      </div>
+    </div>
+    <div class="list-scroll" id="notifList">
+      ${items.length ? items.map(notifItem).join('')
+      : emptyState({
+        iconName: 'bell', title: 'All caught up',
+        text: 'New messages, friend requests and group activity will appear here.',
+      })}
+    </div>`;
+  renderIcons(mid);
+  bindMid(mid);
+}
+
+function notifIcon(n) {
+  switch (n.type) {
+    case 'friend_request': return { i: 'user-plus', cls: 'request' };
+    case 'friend_accept': return { i: 'users', cls: '' };
+    case 'group_invite': return { i: 'users-round', cls: 'request' };
+    case 'group_add': return { i: 'user-plus', cls: '' };
+    case 'group_join_request': return { i: 'user-plus', cls: 'request' };
+    case 'group_accept': return { i: 'users-round', cls: '' };
+    case 'group_remove': return { i: 'log-out', cls: '' };
+    case 'poll': return { i: 'bar-chart-3', cls: '' };
+    case 'quiz': return { i: 'graduation-cap', cls: '' };
+    default: return { i: 'message-circle', cls: '' };
+  }
+}
+
+function notifItem(n) {
+  const { i, cls } = notifIcon(n);
+  const from = n.fromPhoto ? avatarHTML({ displayName: n.fromName, photoURL: n.fromPhoto, username: '' }, 'sm')
+    : `<span class="notif-ico ${cls}">${icon(i)}</span>`;
+  const preview = (state.settings?.notif?.previews !== false) ? esc(n.body || '') : 'New activity';
+  return `<button class="notif-item ${n.read ? '' : 'unread'}" data-notif="${esc(n.id)}">
+    ${from}
+    <span class="notif-body">
+      <span class="notif-title">${esc(n.title)}</span>
+      <span class="notif-text">${preview}</span>
+    </span>
+    <span class="notif-time">${n.createdAt?.toMillis ? timeAgoShort(n.createdAt.toMillis()) : ''}</span>
+  </button>`;
+}
+
+function bindMid(mid) {
+  $('[data-mark-all]', mid)?.addEventListener('click', async () => {
+    const unreadIds = (state.notifs || []).filter(n => !n.read).map(n => n.id);
+    if (unreadIds.length) {
+      await markAllNotificationsRead(unreadIds);
+      toast('All notifications marked as read', 'success', 1800);
     }
-    lastNotifId = newest?.id || lastNotifId;
+  });
+  $$('[data-notif]', mid).forEach(b => b.onclick = async () => {
+    const n = (state.notifs || []).find(x => x.id === b.dataset.notif);
+    if (!n) return;
+    selected = n;
+    renderWorkspace();
+    if (!n.read) {
+      await markNotificationRead(n.id);
+      bus.emit('notif:read', n.id);
+    }
+    navigate(n);
   });
 }
 
-function shouldChimeFor(type) {
-  const s = store.settings;
-  if (type === 'friend-request' || type === 'friend-accepted') return s.notifRequests !== false;
-  if (type === 'group-invite' || type === 'group-added' || type === 'group-removed') return s.notifGroups !== false;
-  return true;
+function navigate(n) {
+  const link = n.link || '';
+  if (link.startsWith('chat:')) {
+    bus.emit('nav:go', 'chats');
+    window.app?.openConversationById(link.slice(5));
+  } else if (['friends', 'groups', 'discover'].includes(link)) {
+    bus.emit('nav:go', link);
+  } else {
+    bus.emit('nav:go', 'chats');
+  }
 }
 
-export function notifIcon(type) {
-  return {
-    'friend-request': 'user-plus',
-    'friend-accepted': 'user-check',
-    'group-invite': 'users-round',
-    'group-added': 'users-round',
-    'group-removed': 'users-round',
-    'group-joined': 'users-round',
-    'quiz-attempt': 'clipboard-check',
-    'poll-vote': 'bar-chart',
-  }[type] || 'bell';
-}
-
-// ---------- panel ----------
-export function renderNotificationsPanel() {
-  const panel = qs('#panelContent');
-  panel.innerHTML = '';
-  const list = el('div', { class: 'notif-list scroll-y' });
-  const head = el('div', { class: 'panel-head', style: 'display:flex;align-items:center;' },
-    el('div', {},
-      el('h1', { text: 'Notifications' }),
-      el('div', { class: 'head-sub', text: 'Requests, invitations and activity' })),
-    el('button', { class: 'btn-ghost', style: 'margin-left:auto;', onclick: async () => {
-      await markNotificationsRead();
-      toast('All caught up', 'Every notification is marked as read.');
-    } }, icon('check-check', 'ic-16'), 'Mark all read'),
-  );
-  panel.append(head, list);
-
-  if (!store.notifications.length) {
-    list.append(el('div', { class: 'empty-state' },
-      el('div', { class: 'es-icon' }, icon('bell')),
-      el('h3', { text: 'No notifications yet' }),
-      el('p', { text: 'Friend requests, group invitations and activity will appear here.' }),
-    ));
-    hydrateIcons(list);
+export function renderWorkspace() {
+  const ws = $('#workspace');
+  ws.classList.add('deco');
+  if (!selected) {
+    const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+    ws.innerHTML = emptyState({
+      iconName: 'bell', title: 'Select a notification',
+      text: 'Choose an item to jump straight to the conversation or activity behind it.',
+    }) + (perm === 'default' ? `
+      <div class="card" style="max-width:420px;margin:0 auto 20px;display:grid;gap:12px;text-align:center">
+        <b style="font-size:15px">Enable background notifications</b>
+        <p class="muted" style="font-size:13.5px;margin:0">Get alerts for messages and requests even when GeeChat is in the background.</p>
+        <button class="btn btn-primary btn-sm" data-enable-push style="justify-self:center">${icon('bell-ring')} Enable</button>
+      </div>` : perm === 'denied' ? `
+      <div class="card" style="max-width:420px;margin:0 auto 20px;text-align:center">
+        <p class="muted" style="font-size:13.5px;margin:0">Background notifications are blocked in your browser settings. You can re-enable them via the padlock icon in the address bar.</p>
+      </div>` : '');
+    renderIcons(ws);
+    $('[data-enable-push]', ws)?.addEventListener('click', () => enablePush(true));
     return;
   }
-  for (const n of store.notifications) {
-    const row = el('div', { class: `notif-row${n.read ? '' : ' unread'}` },
-      el('span', { class: `notif-ic${n.type === 'friend-request' ? ' red' : ''}` }, icon(notifIcon(n.type))),
-      el('div', { class: 'notif-mid' },
-        el('b', { text: n.title }),
-        el('p', { text: store.settings.notifPreview === false ? 'Content hidden in previews' : n.body }),
-      ),
-      el('span', { class: 'notif-time', text: timeAgo(n.createdAt) }),
-    );
-    row.addEventListener('click', async () => {
-      if (!n.read) await markNotificationRead(n.id);
-      if (n.conversationId && window.__gcOpenConv) window.__gcOpenConv(n.conversationId);
-      else if (n.link && window.__gcGo) window.__gcGo(n.link);
-    });
-    list.append(row);
-  }
-  hydrateIcons(list);
+  const n = selected;
+  const { i } = notifIcon(n);
+  ws.innerHTML = `
+    <div class="page-wrap scroll-y"><div class="page-narrow">
+      <div class="card">
+        <div class="row-gap" style="margin-bottom:12px">
+          <span class="notif-ico ${notifIcon(n).cls}">${icon(i)}</span>
+          <div><b style="font-size:16px">${esc(n.title)}</b>
+            <div class="muted" style="font-size:12.5px">${n.createdAt?.toDate ? n.createdAt.toDate().toLocaleString() : ''}</div>
+          </div>
+        </div>
+        <p style="margin:6px 0 16px;color:var(--text-2);font-size:14.5px">${esc(n.body || '')}</p>
+        <button class="btn btn-primary btn-sm" data-go>${icon('arrow-right')} Open</button>
+      </div>
+    </div></div>`;
+  renderIcons(ws);
+  $('[data-go]', ws).onclick = () => navigate(n);
 }
 
-// ---------- web push ----------
-export async function enablePush() {
-  if (!('Notification' in window)) {
-    toast('Not supported', 'This browser does not support notifications.', { error: true });
-    return false;
-  }
-  const perm = await Notification.requestPermission();
-  if (perm !== 'granted') {
-    toast('Permission not granted', 'Enable notifications in your browser settings to receive alerts.', { error: true });
+/* ── web push (background notifications) ───────────────────────────── */
+let fcmUnsub = null;
+
+export async function enablePush(askPermission = false) {
+  if (typeof Notification === 'undefined' || !('serviceWorker' in navigator)) {
+    toast('Background notifications aren\'t supported on this browser', 'info');
     return false;
   }
   if (!VAPID_PUBLIC_KEY) {
-    toast('Foreground alerts enabled',
-      'Background push requires a Web Push certificate configured by the administrator — see the deployment guide.',
-      { icon: 'bell', timeout: 6500 });
-    return true;
+    toast('Background push needs a server configuration step — see the deployment guide.', 'info', 5200);
+    return false;
   }
   try {
-    const { isSupported, getMessaging, getToken, onMessage } = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging.js');
-    if (!(await isSupported())) throw new Error('not supported');
+    if (askPermission && Notification.permission === 'default') {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') { toast('Notification permission wasn\'t granted', 'info'); return false; }
+    }
+    if (Notification.permission !== 'granted') return false;
+
     const reg = await navigator.serviceWorker.register('firebase-messaging-sw.js');
+    const { getMessaging, getToken, onMessage, isSupported } = await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js');
+    if (!isSupported()) return false;
     const messaging = getMessaging();
     const token = await getToken(messaging, {
       vapidKey: VAPID_PUBLIC_KEY,
       serviceWorkerRegistration: reg,
     });
-    if (token) {
-      currentToken = token;
-      await saveDeviceToken(token, navigator.userAgent.includes('Mobile') ? 'web-mobile' : 'web');
-      onMessage(messaging, payload => {
-        const n = payload.notification || {};
-        toast(n.title || 'New message', store.settings.notifPreview ? (n.body || '') : 'Open GeeChat to read it', { icon: 'bell' });
-        playChime('pop');
-      });
-      toast('Push notifications on', 'You will be alerted even when GeeChat is in the background.');
-      return true;
-    }
-  } catch (err) {
-    console.warn('push registration failed', err);
-    toast('Push unavailable', 'Foreground alerts will still work while the app is open.', { icon: 'info' });
+    if (!token) return false;
+    const { db, doc, setDoc, serverTimestamp, deleteDoc, getDoc } = await import('./firebase.js');
+    const existing = await getDoc(doc(db, 'deviceTokens', token));
+    await setDoc(doc(db, 'deviceTokens', token), {
+      uid: state.user.uid,
+      platform: navigator.userAgent.includes('Android') ? 'android' : navigator.userAgent.includes('iPhone') ? 'ios' : 'web',
+      updatedAt: serverTimestamp(),
+    }, { merge: true });
+
+    fcmUnsub?.();
+    fcmUnsub = onMessage(messaging, payload => {
+      const n = payload.notification || {};
+      if (document.hidden) return;
+      if (state.settings?.notif?.previews === false) toast(n.title || 'New message', 'info');
+      else toast(`${n.title || 'New message'} — ${n.body || ''}`, 'info', 5200);
+      playChime();
+    });
+    state.capabilities.push = true;
     return true;
+  } catch (e) {
+    console.warn('push setup', e);
+    return false;
   }
-  return false;
 }
 
 export async function disablePush() {
   try {
-    if (currentToken) await removeDeviceToken(currentToken);
-    if (currentToken) {
-      const { getMessaging, deleteToken } = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging.js');
-      await deleteToken(getMessaging());
+    if (typeof Notification === 'undefined') return;
+    if (!VAPID_PUBLIC_KEY) return;
+    const reg = await navigator.serviceWorker.getRegistration('firebase-messaging-sw.js');
+    const { getMessaging, getToken, deleteToken } = await import('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js');
+    const messaging = getMessaging(reg);
+    const token = await getToken(messaging, { vapidKey: VAPID_PUBLIC_KEY, serviceWorkerRegistration: reg });
+    if (token) {
+      await deleteToken(messaging);
+      const { db, doc, deleteDoc } = await import('./firebase.js');
+      await deleteDoc(doc(db, 'deviceTokens', token)).catch(() => {});
     }
-  } catch { /* ignore */ }
-  currentToken = null;
-  toast('Push notifications off');
+    state.capabilities.push = false;
+  } catch { /* best effort */ }
 }
 
-export function pushSupported() {
-  return 'Notification' in window && 'serviceWorker' in navigator;
-}
-export function pushPermission() {
-  return 'Notification' in window ? Notification.permission : 'denied';
+/* ── sound ─────────────────────────────────────────────────────────── */
+let audioCtx = null;
+export function playChime(kind = 'message') {
+  if (state.settings?.notif && state.settings.notif.sound === false) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') { audioCtx.resume?.(); }
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, t);
+    osc.frequency.setValueAtTime(660, t + .1);
+    gain.gain.setValueAtTime(.0001, t);
+    gain.gain.exponentialRampToValueAtTime(.12, t + .02);
+    gain.gain.exponentialRampToValueAtTime(.0001, t + .3);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + .32);
+  } catch { /* autoplay policies */ }
 }

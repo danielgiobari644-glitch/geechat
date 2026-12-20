@@ -1,107 +1,147 @@
-// GeeChat — profile view and editing.
-import { store, updateProfile, updateSettings } from './database.js';
-import { el, qs, icon, avatarEl, openModal, toast, hydrateIcons, fmtDay } from './ui.js';
-import { uploadMedia, pickFile, sizedUrl } from './media.js';
-import { updateProfile as updateAuthProfile } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { fs as fb } from './firebase.js';
+/* GeeChat — profile.js
+   Own profile: view + edit (photo, name, bio), account info. */
 
-export function renderProfilePanel() {
-  const panel = qs('#panelContent');
-  panel.innerHTML = '';
-  const me = store.me;
-  const list = el('div', { class: 'scroll-y', style: 'flex:1;padding-bottom:20px;' });
+import { state, bus } from './store.js';
+import { saveProfile } from './database.js';
+import { uploadImageFile, imgThumb } from './media.js';
+import {
+  $, $$, esc, icon, renderIcons, avatarHTML, toast, fmtDate, openModal,
+} from './ui.js';
 
-  const hero = el('div', { class: 'profile-hero' },
-    avatarEl(me, 96),
-    el('h2', { text: me.displayName }),
-    el('div', { class: 'uname', text: `@${me.username}` }),
-    me.bio ? el('div', { class: 'bio', text: me.bio }) : el('div', { class: 'bio', text: 'No bio yet — tell people a little about yourself.' }),
-    el('div', { style: 'display:flex;gap:8px;margin-top:6px;' },
-      el('button', { class: 'btn-small', onclick: () => openEditProfile() }, icon('pencil', 'ic-16'), 'Edit profile'),
-    ),
-  );
+export function render() {
+  const me = state.me || {};
+  const mid = $('#midPanel');
+  const ws = $('#workspace');
 
-  const rows = el('div', { class: 'settings-list' });
-  rows.append(
-    settingsGroup('Account', [
-      rowInfo('at-sign', 'Username', `@${me.username}`),
-      rowInfo('mail', 'Sign-in email', fb.auth?.currentUser?.email || '—'),
-      rowInfo('clock', 'Member since', me.createdAt ? fmtDay(me.createdAt) : '—'),
-      rowInfo('message-circle', 'Friends', String(store.friends.size)),
-      rowInfo('users-round', 'Groups', String([...store.conversations.values()].filter(c => c.type === 'group').length)),
-    ]),
-    settingsGroup('Privacy', [
-      rowInfo('shield', 'Friend requests', store.settings.requireFriendApproval ? 'Approval required' : 'Auto-accept'),
-      rowInfo('users-round', 'Group invitations', store.settings.requireGroupApproval ? 'Approval required' : 'Direct adds allowed'),
-      rowInfo('eye', 'Online status', store.settings.showOnline ? 'Visible' : 'Hidden'),
-      el('button', { class: 'set-row', onclick: () => window.__gcGo?.('settings') },
-        icon('settings'), el('span', { class: 'sr-mid' }, el('b', { text: 'Open settings' }))),
-    ]),
-  );
+  mid.innerHTML = `
+    <div class="mid-head">
+      <div class="mid-topline"><h2 class="mid-title">Profile</h2></div>
+      <div class="card" style="margin:4px 0 0;text-align:center">
+        <div style="display:grid;justify-items:center;gap:10px">
+          <span data-my-avatar>${avatarHTML(me, '')}</span>
+          <b style="font-size:16px">${esc(me.displayName || '')}</b>
+          <span class="uname" style="color:var(--primary);font-weight:600;font-size:13.5px">@${esc(me.username || '')}</span>
+          ${me.bio ? `<p class="muted" style="font-size:13px;margin:0;max-width:26ch">${esc(me.bio)}</p>` : ''}
+        </div>
+        <div class="stat-row" style="justify-content:center;margin-top:16px">
+          <div class="stat"><b>${state.friends.length}</b><span>Friends</span></div>
+          <div class="stat"><b>${state.groups.length}</b><span>Groups</span></div>
+        </div>
+        <button class="btn btn-primary btn-sm" data-edit-profile style="margin-top:16px">${icon('pen-line')} Edit profile</button>
+      </div>
+    </div>
+    <div class="list-scroll" style="padding-top:10px">
+      <div class="card">
+        <h3>${icon('info')} Account</h3>
+        <div class="setting-row"><div class="setting-label"><b>Username</b></div><span class="muted">@${esc(me.username || '')}</span></div>
+        <div class="setting-row"><div class="setting-label"><b>Member since</b></div><span class="muted">${fmtDate(me.createdAt)}</span></div>
+        <div class="setting-row"><div class="setting-label"><b>Status</b></div><span class="muted">${me.online ? 'Online' : 'Offline'}</span></div>
+      </div>
+      <button class="btn btn-secondary btn-sm" data-goto-settings style="width:100%">${icon('settings')} Privacy &amp; settings</button>
+    </div>`;
+  renderIcons(mid);
+  $('[data-edit-profile]', mid).onclick = editDialog;
+  $('[data-goto-settings]', mid).onclick = () => bus.emit('nav:go', 'settings');
 
-  list.append(hero, rows);
-  panel.append(list);
-  hydrateIcons(panel);
+  ws.classList.add('deco');
+  ws.innerHTML = `
+    <div class="page-wrap scroll-y"><div class="page-narrow">
+      <div class="card">
+        <div class="profile-hero">
+          <span data-hero-avatar>${avatarHTML(me, '')}</span>
+          <div class="profile-id grow">
+            <h2>${esc(me.displayName || '')}</h2>
+            <div class="uname">@${esc(me.username || '')}</div>
+            ${me.bio ? `<div class="bio">${esc(me.bio)}</div>` : '<div class="bio muted">No bio yet — tell people a little about yourself.</div>'}
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>${icon('pen-line')} Edit profile</h3>
+        <label class="field" style="background:var(--surface)"><span class="field-ico">${icon('user')}</span>
+          <input id="pfName" value="${esc(me.displayName || '')}" maxlength="40" placeholder="Display name"/></label>
+        <label class="field" style="background:var(--surface);align-items:flex-start">
+          <span class="field-ico" style="margin-top:12px">${icon('book-open')}</span>
+          <textarea id="pfBio" rows="3" maxlength="160" placeholder="Short bio" style="flex:1;background:none;border:0;outline:0;padding:12px 14px 12px 0;resize:none"></textarea></label>
+        <div style="display:flex;gap:10px;justify-content:flex-end">
+          <button class="btn btn-primary btn-sm" data-save-profile>Save changes</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>${icon('image')} Profile photo</h3>
+        <p class="muted" style="font-size:13.5px;margin:0 0 12px">Choose a new picture — square images look best.</p>
+        <label class="btn btn-secondary btn-sm" style="cursor:pointer">
+          ${icon('camera')} Change photo<input type="file" id="pfPhoto" accept="image/*" hidden/>
+        </label>
+      </div>
+    </div></div>`;
+  renderIcons(ws);
+  $('#pfBio', ws).value = me.bio || '';
+  $('[data-save-profile]', ws).onclick = saveFromForm;
+  $('#pfPhoto', ws).addEventListener('change', onPhotoPicked);
 }
 
-function settingsGroup(title, rows) {
-  return el('div', { class: 'settings-group' },
-    el('h4', { text: title }),
-    el('div', { class: 'settings-card' }, rows),
-  );
-}
-function rowInfo(ic, label, value) {
-  return el('div', { class: 'set-row' }, icon(ic),
-    el('span', { class: 'sr-mid' }, el('b', { text: label })),
-    el('span', { class: 'sr-end', text: value }));
+function refreshAvatars() {
+  const me = state.me || {};
+  $$('[data-my-avatar]').forEach(el => el.innerHTML = avatarHTML(me, ''));
+  $$('[data-hero-avatar]').forEach(el => el.innerHTML = avatarHTML(me, ''));
 }
 
-export function openEditProfile() {
-  const me = store.me;
-  let avatarFile = null;
-  const avBtn = el('button', { class: 'reg-avatar', type: 'button' });
-  if (me.photoURL) avBtn.append(el('img', { src: me.photoURL, alt: '' }));
-  else { avBtn.append(avatarEl(me, 74)); }
-  avBtn.addEventListener('click', async () => {
-    const file = await pickFile('image/*');
-    if (!file) return;
-    try {
-      avatarFile = file;
-      avBtn.innerHTML = '';
-      avBtn.append(el('img', { src: URL.createObjectURL(file), alt: '' }));
-    } catch { /* ignore */ }
+async function onPhotoPicked(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  e.target.value = '';
+  if (file.size > 8 * 1048576) { toast('Image too large — max 8 MB', 'error'); return; }
+  if (!file.type.startsWith('image/')) { toast('Please choose an image file', 'error'); return; }
+  const dismiss = toast('Uploading photo…', 'info', 30000);
+  try {
+    const up = await uploadImageFile(file);
+    await saveProfile({ photoURL: up.secure_url });
+    state.me.photoURL = up.secure_url;
+    refreshAvatars();
+    dismiss();
+    toast('Profile photo updated', 'success', 1800);
+  } catch (err) {
+    dismiss();
+    toast(`Photo upload failed: ${err.message}`, 'error', 5200);
+  }
+}
+
+async function saveFromForm() {
+  const name = $('#pfName')?.value.trim();
+  const bio = $('#pfBio')?.value.trim();
+  if (!name) { toast('Display name can\'t be empty', 'error'); return; }
+  try {
+    await saveProfile({ displayName: name, bio });
+    state.me.displayName = name;
+    state.me.bio = bio;
+    const { updateProfile, auth } = await import('./firebase.js');
+    await updateProfile(auth.currentUser, { displayName: name });
+    toast('Profile saved', 'success', 1800);
+    bus.emit('profile:updated');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function editDialog() {
+  const me = state.me || {};
+  const m = openModal({
+    title: 'Edit profile',
+    body: `
+      <label class="field" style="background:var(--surface)"><span class="field-ico">${icon('user')}</span><input id="epName" value="${esc(me.displayName || '')}" maxlength="40" placeholder="Display name"/></label>
+      <label class="field" style="background:var(--surface)"><span class="field-ico">${icon('book-open')}</span><input id="epBio" value="${esc(me.bio || '')}" maxlength="160" placeholder="Short bio"/></label>
+      <div style="font-size:12.5px;color:var(--text-2)">To change your photo use the Profile page.</div>`,
+    foot: `<button class="btn btn-secondary btn-sm" data-cancel>Cancel</button><button class="btn btn-primary btn-sm" data-save>Save</button>`,
   });
-  const name = el('input', { value: me.displayName, maxlength: 40 });
-  const bio = el('textarea', { rows: 3, maxlength: 140, placeholder: 'Short bio' });
-  bio.value = me.bio || '';
-  name.style.cssText = 'width:100%;padding:11px 14px;border-radius:14px;border:1px solid var(--border);background:var(--surface);color:var(--text);';
-  bio.style.cssText = name.style.cssText + 'resize:none;';
-  const err = el('div', { class: 'auth-error hidden' });
-
-  openModal({
-    title: 'Edit profile', icon: 'pencil',
-    body: el('div', {},
-      el('div', { style: 'display:flex;gap:16px;align-items:center;' }, avBtn,
-        el('div', { style: 'flex:1;' }, name)),
-      el('div', { class: 'mini-title', text: 'Bio', style: 'margin-top:12px;' }), bio, err),
-    actions: [
-      { label: 'Cancel', class: 'btn-ghost' },
-      { label: 'Save', class: 'btn-small', onClick: async (close) => {
-        try {
-          if (name.value.trim().length < 2) throw new Error('Please enter your display name.');
-          const patch = { displayName: name.value.trim(), bio: bio.value.trim() };
-          if (avatarFile) {
-            const res = await uploadMedia(avatarFile, { kind: 'image' });
-            patch.photoURL = sizedUrl(res.url, 256);
-          }
-          await updateProfile(patch);
-          await updateAuthProfile(fb.auth.currentUser, { displayName: patch.displayName, ...(patch.photoURL ? { photoURL: patch.photoURL } : {}) });
-          store.me = { ...store.me, ...patch };
-          close();
-          toast('Profile updated');
-          renderProfilePanel();
-        } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
-      } },
-    ],
-  });
+  $('[data-cancel]', m.el).onclick = m.close;
+  $('[data-save]', m.el).onclick = async () => {
+    const name = $('#epName', m.el).value.trim();
+    if (!name) { toast('Name can\'t be empty', 'error'); return; }
+    await saveProfile({ displayName: name, bio: $('#epBio', m.el).value.trim() });
+    state.me.displayName = name;
+    state.me.bio = $('#epBio', m.el).value.trim();
+    m.close();
+    refreshAvatars();
+    bus.emit('profile:updated');
+    toast('Profile saved', 'success', 1600);
+  };
 }

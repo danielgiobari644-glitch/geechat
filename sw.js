@@ -1,95 +1,75 @@
-/* GeeChat — app shell service worker.
-   Caches only static application assets. Never caches conversations,
-   messages or any authenticated API responses. */
-const VERSION = 'geechat-v9';
+/* GeeChat — sw.js
+   Application-shell service worker: precache the app shell, serve it
+   offline, and never cache private data (database and media API traffic
+   always goes to the network).
+
+   Strategy
+   - navigations: network-first → cached shell fallback (offline banner shows)
+   - static assets: stale-while-revalidate
+   - everything else (data APIs, media CDN, fonts): network only  */
+
+const VERSION = 'geechat-v1.1.0-flat';
 const SHELL = [
+  './',
   './index.html',
-  './styles.css?v=8',
+  './styles.css',
   './manifest.json',
-  './firebase-config.js',
-  './app.js?v=8',
-  './firebase.js',
-  './auth.js',
-  './database.js',
-  './chat.js',
-  './groups.js',
-  './friends.js',
-  './media.js',
-  './klipy.js',
-  './notifications.js',
-  './polls.js',
-  './quizzes.js',
-  './profile.js',
-  './settings.js',
-  './ui.js',
-  './inter-var.woff2',
-  './manrope-var.woff2',
-  './icon-96.png',
-  './icon-192.png',
-  './icon-512.png',
-  './icon-maskable-512.png',
-  './apple-touch-icon.png',
-  './favicon.svg',
-  './favicon-32.png',
+  './lucide.min.js',
+  './app.js', './firebase.js', './store.js', './ui.js', './emoji.js',
+  './auth.js', './database.js', './chat.js', './media.js',
+  './groups.js', './friends.js', './notifications.js',
+  './polls.js', './quizzes.js', './profile.js', './settings.js',
+  './icon-192.png', './icon-512.png', './icon-maskable-512.png',
+  './favicon.png', './apple-touch-icon.png',
 ];
 
-self.addEventListener('install', (event) => {
+self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(VERSION).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting())
+    caches.open(VERSION).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting())
   );
 });
 
-self.addEventListener('activate', (event) => {
+self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
-self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  // Only handle same-origin GET navigation/static requests.
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
-  // Never cache Firebase Hosting internal paths ("/__/…") or anything else
-  // that looks like a data/auth endpoint. The app's own firebase*.js files
-  // stay in the shell cache — they are static, same-origin assets.
-  if (url.pathname.startsWith('/__/') || url.pathname.startsWith('/__')) return;
+const STATIC_RE = /\.(css|js|json|png|jpg|jpeg|svg|webp|ico|woff2?)$/i;
 
-  // Code (HTML/JS/CSS): NETWORK-FIRST with cache fallback. Stale-while-
-  // revalidate here mixed fresh index.html with OLD cached modules on the
-  // first load after a redeploy — broken boots for one reload. Offline users
-  // still get the cached shell.
-  const dest = event.request.destination;
-  if (event.request.mode === 'navigate' || dest === 'script' || dest === 'style') {
+self.addEventListener('fetch', event => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+
+  /* Only handle same-origin shell requests; leave APIs/CDNs to the network. */
+  if (url.origin !== self.location.origin) return;
+
+  if (req.mode === 'navigate') {
     event.respondWith(
-      // cache:'no-store' — Firebase Hosting sends max-age=3600 for plain
-      // assets, which would otherwise serve an hour-old module after a fix.
-      fetch(event.request, { cache: 'no-store' })
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            const key = event.request.mode === 'navigate' ? './index.html' : event.request;
-            caches.open(VERSION).then((c) => c.put(key, copy)).catch(() => {});
-          }
+      fetch(req)
+        .then(res => {
+          const copy = res.clone();
+          caches.open(VERSION).then(c => c.put('./index.html', copy)).catch(() => { });
           return res;
         })
-        .catch(() => caches.match(event.request.mode === 'navigate' ? './index.html' : event.request))
+        .catch(() => caches.match('./index.html'))
     );
     return;
   }
 
-  // Other static assets (fonts, icons, manifest): stale-while-revalidate
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const fetchPromise = fetch(event.request).then((res) => {
-        if (res.ok) {
+  if (STATIC_RE.test(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then(cached => {
+        const fetching = fetch(req).then(res => {
           const copy = res.clone();
-          caches.open(VERSION).then((c) => c.put(event.request, copy)).catch(() => {});
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || fetchPromise;
-    })
-  );
+          caches.open(VERSION).then(c => c.put(req, copy)).catch(() => { });
+          return res;
+        }).catch(() => cached);
+        return cached || fetching;
+      })
+    );
+  }
 });

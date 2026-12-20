@@ -1,52 +1,52 @@
-/* GeeChat — background push service worker (messaging).
-   Displays push notifications when the app is closed or backgrounded.
-   Configuration is shared with the app through firebase-config.js.
-   A broken firebase-config.js must not kill this worker: background push
-   is optional and degrades to "off" with a console warning instead. */
-importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');
-importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js');
+/* GeeChat — firebase-messaging-sw.js
+   Background push-notification service worker.
+   Registered automatically when the user enables background notifications. */
 
-let GEECHAT_CFG = null;
-try {
-  importScripts('./firebase-config.js');
-  GEECHAT_CFG = self.GEECHAT_CONFIG || null;
-} catch {
-  console.warn('[GeeChat] firebase-config.js failed to load — background push disabled.');
-}
+importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js');
+importScripts('https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging-compat.js');
 
-if (GEECHAT_CFG && GEECHAT_CFG.firebaseConfig && GEECHAT_CFG.firebaseConfig.apiKey) {
-  firebase.initializeApp(GEECHAT_CFG.firebaseConfig);
+firebase.initializeApp({
+  apiKey: "AIzaSyADYoxE4PrnzpA3bebDyG1wdzbNOFa_8p0",
+  authDomain: "geevox.firebaseapp.com",
+  databaseURL: "https://geevox-default-rtdb.firebaseio.com",
+  projectId: "geevox",
+  storageBucket: "geevox.firebasestorage.app",
+  messagingSenderId: "755614550046",
+  appId: "1:755614550046:web:61e36ca92a92af5668c60f"
+});
 
-  const messaging = firebase.messaging();
+const messaging = firebase.messaging();
 
-  messaging.onBackgroundMessage((payload) => {
-    const title = payload.notification?.title || payload.data?.title || 'GeeChat';
-    const body = payload.notification?.body || payload.data?.body || 'You have a new message';
-    const link = payload.data?.link || payload.fcmOptions?.link || '/';
-    self.registration.showNotification(title, {
-      body,
-      icon: './icon-192.png',
-      badge: './icon-96.png',
-      tag: payload.data?.conversationId || undefined,
-      data: { link },
-    });
+/* Messages sent by the trusted server-side function include title/body/link. */
+messaging.onBackgroundMessage(payload => {
+  const n = payload.notification || payload.data || {};
+  const title = n.title || 'GeeChat';
+  const body = n.body || 'You have a new message';
+  const link = n.link || './index.html';
+  self.registration.showNotification(title, {
+    body,
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    tag: payload.collapseKey || 'geechat',
+    data: { link },
+    vibrate: [80, 40, 80],
   });
-} else {
-  console.warn('[GeeChat] background push disabled: no Firebase configuration.');
-}
+});
 
-self.addEventListener('notificationclick', (event) => {
+self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const target = event.notification.data?.link || '/';
+  const link = (event.notification.data && event.notification.data.link) || './index.html';
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if ('focus' in client) {
-          client.navigate(target);
-          return client.focus();
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
+      const target = link.startsWith('chat:') ? './index.html' : link;
+      for (const client of list) {
+        if (client.url.includes('index.html') && 'focus' in client) {
+          client.focus();
+          client.postMessage({ type: 'notification-click', link });
+          return;
         }
       }
-      return self.clients.openWindow(target);
+      return clients.openWindow(target);
     })
   );
 });

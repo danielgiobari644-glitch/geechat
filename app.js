@@ -1,493 +1,807 @@
-// GeeChat — application bootstrap, routing and the main dashboard.
-import { fs as fb, VAPID_PUBLIC_KEY, APP_VERSION, checkPlatform } from './firebase.js';
+/* GeeChat — app.js
+   Application bootstrap: theme engine, routing, realtime watchers,
+   the chats view, discover view, navigation, PWA install & updates. */
+
 import {
-  store, subscribeConversations, subscribeUser, tsVal,
-  discoverGroups, searchUsers, ensureDm, ensureJoinRequest,
-  markConvDelivered, persistLocalSettings,
+  state, bus, teardownListeners,
+} from './store.js';
+import {
+  auth, db, onAuthStateChanged, signOut,
+  doc, getDoc, collection,
+} from './firebase.js';
+import {
+  ensureUserDoc, watchMe, watchSettings, saveSettings, watchBlocks,
+  watchFriends, watchIncomingRequests, watchOutgoingRequests,
+  watchMyDms, watchMyGroups, watchGroupInvitations, watchNotifications,
+  startPresence, stopPresence, isRecentlyActive, getUser, getUserByUsername, openDm,
 } from './database.js';
-import { initAuth, showAuthView, showLandingView, initAuthUI } from './auth.js';
+import { initAuthScreen, authErrorMessage, isRegistering } from './auth.js';
+import * as chat from './chat.js';
+import * as friendsView from './friends.js';
+import * as groupsView from './groups.js';
+import * as notificationsView from './notifications.js';
+import * as profileView from './profile.js';
+import * as settingsView from './settings.js';
+import { playChime } from './notifications.js';
+import { requestToJoinGroup, joinPublicGroup } from './database.js';
 import {
-  el, qs, qsa, icon, avatarEl, hydrateIcons, toast, fmtTime, applyTheme, getThemePref, primeAudio,
+  $, $$, esc, icon, renderIcons, paintLogos, avatarHTML, toast, listTime,
+  emptyState, skeletonList, openModal, closeModal, contextMenu,
+  confirmDialog, debounce,
 } from './ui.js';
-import { openConversation, closeConversation, teardown } from './chat.js';
-import { renderFriendsPanel, setChatOpener, rerenderFriends } from './friends.js';
-import { renderGroupsPanel, setGroupOpener, rerenderGroups } from './groups.js';
-import { renderNotificationsPanel, initNotifications } from './notifications.js';
-import { renderProfilePanel } from './profile.js';
-import { renderSettingsPanel } from './settings.js';
 
-// Paint theme before first frame to avoid a flash of the wrong theme.
-applyTheme(getThemePref(), { persist: false });
+const VERSION = '1.0.0';
 
-// Firestore helpers used by app-level listeners
-import { collection, query, where, onSnapshot } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+/* ═══════════ THEME ENGINE ═══════════ */
+function computeAuto() {
+  const h = new Date().getHours();
+  return (h >= 6 && h < 18) ? 'light' : 'dark';
+}
+function themePref() { return localStorage.getItem('geechat.theme') || 'auto'; }
+function applyTheme(pref, { persist = false } = {}) {
+  if (persist) localStorage.setItem('geechat.theme', pref);
+  const theme = pref === 'auto' ? computeAuto() : pref;
+  document.documentElement.setAttribute('data-theme', theme);
+  const meta = $$('meta[name="theme-color"]');
+  const color = theme === 'light' ? '#F5F8F6' : '#091525';
+  if (meta.length >= 2) {
+    meta[0].setAttribute('content', theme === 'light' ? '#F5F8F6' : '#091525');
+    meta[1].setAttribute('content', theme === 'light' ? '#F5F8F6' : '#091525');
+  }
+  $('#railTheme')?.setAttribute('data-mode', pref);
+  if (!pref || pref === 'auto') {
+    /* re-evaluate periodically while in auto mode */
+    clearInterval(autoTimer);
+    if (pref === 'auto') autoTimer = setInterval(() => {
+      if (computeAuto() !== document.documentElement.getAttribute('data-theme')) applyTheme('auto');
+    }, 60000);
+  } else clearInterval(autoTimer);
+}
+let autoTimer = null;
+setInterval(() => { /* hourly clock rollover for auto theme */ }, 3600e3);
+bus.on('theme:set', pref => applyTheme(pref, { persist: true }));
 
-let activeView = 'chats';
-let convFilter = 'all';
-let convSearch = '';
-let unsubNotifs = null;
-let unsubFriendReqs = null;
-let unsubConvs = null;
+/* ═══════════ USERS CACHE ═══════════ */
+const usersCache = new Map();
+async function userById(uid) {
+  if (usersCache.has(uid)) return usersCache.get(uid);
+  const u = await getUser(uid);
+  if (u) usersCache.set(uid, u);
+  return u;
+}
 
-// Global navigation hooks used across modules
-window.__gcGo = (view) => setView(view);
-window.__gcOpenConv = (convId) => { setView('chats'); openConversation(convId); };
+/* ═══════════ BOOT ═══════════ */
+let booted = false;
+let authHandlersBound = false;
 
-// Theme pills work on both the auth page and the app shell.
-qsa('.theme-pill').forEach(btn => {
-  btn.addEventListener('click', () => {
-    primeAudio();
-    const cur = getThemePref();
-    const eff = document.documentElement.dataset.theme;
-    const next = eff === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    persistLocalSettings(next);
-    if (store.uid && cur !== next) {
-      import('./database.js').then(({ updateSettings }) => updateSettings({ theme: next }));
+onAuthStateChanged(auth, async user => {
+  if (user) {
+    if (isRegistering()) {
+      /* boot once the registration flow finishes its writes */
+      const wait = () => {
+        if (isRegistering()) return setTimeout(wait, 200);
+        bootUser(user);
+      };
+      wait();
+      return;
     }
-  });
+    bootUser(user);
+  } else {
+    state.user = null;
+    booted = false;
+    stopPresence();
+    teardownListeners();
+    chat.teardownChat();
+    teardownAppWatchers();
+    $('#appShell').classList.add('hidden');
+    $('#authScreen').classList.remove('hidden');
+    paintLogos($('#authScreen'));
+    renderIcons($('#authScreen'));
+  }
 });
 
-// ---------- boot ----------
-// Verify the platform configuration before wiring authentication: with an
-// invalid Firebase API key the app shows a guided setup screen instead of
-// failing with cryptic 400 errors from identitytoolkit.
-(async () => {
-  const status = await checkPlatform();
-  hideSplash();
-  if (!status.ok) { showSetupScreen(status); window.__geechatBooted = true; return; }
-  initAuthUI();
-  // Forms are wired and the auth observer is registered — from here the boot
-  // safety net in index.html stops intercepting native form submissions.
-  window.__geechatBooted = true;
-  initAuth({
-    onReady: async (authed) => {
-      if (authed) await enterApp();
-      // Signed out at boot (or after logout): the landing page, not the form.
-      else showLandingView();
-    },
-  });
-})();
-
-// Fade the splash out smoothly instead of yanking it off the screen.
-function hideSplash() {
-  const s = qs('#splash');
-  if (!s) return;
-  s.classList.add('out');
-  setTimeout(() => s.remove(), 320);
+function bootUser(user) {
+  ensureUserDoc(user)
+    .catch(e => toast(authErrorMessage(e?.code), 'error'))
+    .finally(() => {
+      state.user = user;
+      startApp();
+    });
 }
 
-// ---------- setup screen (bad / missing platform configuration) ----------
-function showSetupScreen(status) {
-  const REASONS = {
-    apiKey: 'Google rejected the bundled Firebase API key ("API key not valid"). The app needs the credentials of its own Firebase project before anyone can sign in.',
-    broken: 'firebase-config.js could not be loaded — it has a syntax error (the browser console shows the exact line, usually a snippet pasted in the wrong spot). Open the file and make sure your Firebase snippet sits BETWEEN the two "FIREBASE CONFIG START/END" marker lines, and nowhere else.',
-    project: 'Google did not accept the Firebase project referenced in the configuration — the project may have been deleted or the values pasted incorrectly.',
-    config: 'The configuration in firebase-config.js is missing required Firebase fields.',
-  };
-  const reason = REASONS[status.code] || 'The platform configuration could not be verified.';
-  const missing = status.missing?.length
-    ? el('p', { class: 'setup-missing', text: `Missing: ${status.missing.join(', ')}` }) : null;
-
-  const steps = [
-    'Create a free project at console.firebase.google.com.',
-    'Build → Authentication → Get started → enable Email/Password (and Google, if wanted).',
-    'Build → Firestore Database → Create database (production mode).',
-    'Project settings → General → Your apps → Web (</>) → register an app → copy the firebaseConfig values.',
-    'Open firebase-config.js and replace the firebaseConfig block with them.',
-    'Authentication → Settings → Authorized domains → add the domain the app is hosted on.',
-    'Deploy the included firestore.rules and firestore.indexes.json (see README).',
-  ];
-  const list = el('ol', { class: 'setup-steps' },
-    steps.map(s => el('li', { text: s })));
-
-  const retryBtn = el('button', { class: 'btn-small setup-retry' },
-    icon('refresh-cw', 'ic-16'), el('span', { text: 'Retry connection' }));
-  retryBtn.addEventListener('click', async () => {
-    retryBtn.disabled = true;
-    const again = await checkPlatform(true);
-    if (again.ok) { location.reload(); return; }
-    status.code = again.code;
-    reasonNode.textContent = REASONS[again.code] || REASONS.config;
-    missingNote.classList.remove('hidden');
-    retryBtn.disabled = false;
-  });
-  const reasonNode = el('p', { class: 'setup-reason', text: reason });
-  const missingNote = el('p', { class: 'setup-missing hidden', text: 'Still failing — re-check every value in firebase-config.js, then reload.' });
-
-  const view = el('div', { class: 'setup-view', id: 'setupView' },
-    el('div', { class: 'setup-card' },
-      el('div', { class: 'setup-badge' }, icon('key-round')),
-      el('h1', { text: 'Connect GeeChat to Firebase' }),
-      reasonNode, missing, missingNote,
-      list,
-      el('div', { class: 'setup-foot' }, retryBtn,
-        el('span', { class: 'setup-hint', text: 'After saving firebase-config.js, press Retry (a hard refresh may be needed).' })),
-    ),
-  );
-  document.body.append(view);
+const appUnsubs = [];
+function teardownAppWatchers() {
+  appUnsubs.forEach(fn => { try { fn(); } catch { /* */ } });
+  appUnsubs.length = 0;
+  state.friends = []; state.groups = []; state.convList = [];
+  state.notifs = []; state.friendRequests = []; state.outgoingRequests = [];
+  state.groupInvites = []; state.blocked = [];
+  usersCache.clear();
 }
 
-async function enterApp() {
-  qs('#authView').classList.add('hidden');
-  qs('#appView').classList.remove('hidden');
-  hydrateIcons(qs('#appView'));
+async function startApp() {
+  if (!authHandlersBound) { bindRail(); bindGlobalEvents(); authHandlersBound = true; }
+  applyTheme(themePref());
 
-  setChatOpener(convId => { setView('chats'); openConversation(convId); });
-  setGroupOpener(convId => { setView('chats'); openConversation(convId); });
-
-  unsubConvs?.();
-  unsubConvs = subscribeConversations(convs => {
-    for (const c of convs) {
-      // recipients: mark delivered as soon as the device sees a new last message
-      const last = c.lastMessage;
-      if (last && last.senderId !== store.uid && !c.deliveredAt?.[store.uid]) markConvDelivered(c.id);
-      if (c.type !== 'group') {
-        const other = c.participants.find(p => p !== store.uid);
-        if (other) subscribeUser(other, () => { if (activeView === 'chats') renderChatsList(); });
+  /* profile + settings watchers */
+  appUnsubs.push(watchMe(state.user.uid, me => {
+    state.me = me;
+    if (me) usersCache.set(me.uid, { ...me, photoURL: me.photoURL || '' });
+    if (state.view === 'profile' || state.view === 'settings') renderCurrent();
+    updateHeaderBits();
+  }));
+  appUnsubs.push(watchSettings(state.user.uid, s => {
+    state.settings = s;
+    if (s?.theme && !localStorage.getItem('geechat.theme')) {
+      localStorage.setItem('geechat.theme', s.theme);
+      applyTheme(s.theme);
+    }
+  }));
+  appUnsubs.push(watchBlocks(state.user.uid, list => {
+    state.blocked = list;
+    if (state.view === 'settings' && settingsView.section === 'blocked') renderCurrent();
+  }));
+  appUnsubs.push(watchFriends(friends => {
+    state.friends = friends;
+    friends.forEach(f => usersCache.set(f.uid, f));
+    renderCurrent();
+    updateBadges();
+  }));
+  appUnsubs.push(watchIncomingRequests(reqs => {
+    state.friendRequests = reqs;
+    renderCurrent();
+    updateBadges();
+  }));
+  appUnsubs.push(watchOutgoingRequests(reqs => { state.outgoingRequests = reqs; renderCurrent(); }));
+  appUnsubs.push(watchGroupInvitations(invs => {
+    state.groupInvites = invs;
+    renderCurrent();
+    updateBadges();
+  }));
+  appUnsubs.push(watchNotifications(list => {
+    const prevIds = new Set((state.notifs || []).map(n => n.id));
+    const fresh = list.filter(n => !n.read && !prevIds.has(n.id));
+    state.notifs = list;
+    state.unread.notifs = list.filter(n => !n.read).length;
+    if (fresh.length && booted) {
+      const n = fresh[0];
+      const kind = n.type?.startsWith('friend') ? 'friendRequests'
+        : n.type?.startsWith('group') ? 'groups' : 'messages';
+      if (state.settings?.notif?.[kind] !== false) {
+        playChime();
+        toast(`${n.title}: ${n.body}`, 'info', 5000, {
+          label: 'View', onClick: () => { bus.emit('nav:go', 'notifications'); notificationsView.render(); },
+        });
       }
+    }
+    renderCurrent();
+    updateBadges();
+  }));
+  appUnsubs.push(watchMyDms(dms => {
+    state._dms = dms;
+    reconcileConvList();
+  }));
+  appUnsubs.push(watchMyGroups(groups => {
+    state._groupsLive = groups;
+    state.groups = groups;
+    groupsView.refreshSelected();
+    reconcileConvList();
+  }));
+  startPresence();
+
+  /* show shell */
+  $('#authScreen').classList.add('hidden');
+  $('#appShell').classList.remove('hidden');
+  booted = true;
+  state.view = 'chats';
+  renderAll();
+  paintLogos(document);
+  renderIcons(document);
+}
+
+/* ═══════════ CONVERSATION LIST ═══════════ */
+async function reconcileConvList() {
+  const dms = state._dms || [];
+  /* resolve peer profiles (cached) */
+  await Promise.all(dms.map(async c => {
+    const peerUid = (c.participants || []).find(p => p !== state.user.uid);
+    if (!peerUid) return;
+    const u = await userById(peerUid);
+    if (u) {
+      c.peerName = u.displayName;
+      c.peerUsername = u.username;
+      c.peerPhoto = u.photoURL || '';
+      c.peerOnline = u.online && isRecentlyActive(u) && u.settings?.showOnline !== false;
+    }
+  }));
+  const all = [...dms, ...(state._groupsLive || [])];
+  all.sort((a, b) => {
+    const ta = a.lastMessage?.createdAt || a.updatedAt?.toMillis?.() || 0;
+    const tb = b.lastMessage?.createdAt || b.updatedAt?.toMillis?.() || 0;
+    return tb - ta;
+  });
+  state.convList = all;
+  state.unread.chats = all.reduce((n, c) => n + (c.unread?.[state.user.uid] || 0), 0);
+  if (state.view === 'chats') renderMid();
+  updateBadges();
+}
+
+function convSubtitle(c) {
+  const uid = state.user.uid;
+  if (c.type === 'group') {
+    const lm = c.lastMessage;
+    const typingBy = Object.entries(c.typing || {}).find(([u, exp]) => u !== uid && exp > Date.now());
+    if (typingBy) return `<span class="typing-row">Typing…</span>`;
+    if (!lm) return `${(c.members || []).length} members`;
+    const who = lm.senderId === uid ? 'You' : (lm.senderName || '').split(' ')[0];
+    return `<span>${esc(who)}: ${esc(previewText(lm))}</span>`;
+  }
+  const peerTyping = Object.entries(c.typing || {}).find(([u, exp]) => u !== uid && exp > Date.now());
+  if (peerTyping) return `<span class="typing-row">Typing…</span>`;
+  const lm = c.lastMessage;
+  if (!lm) return `<span>New conversation</span>`;
+  const who = lm.senderId === uid ? 'You: ' : '';
+  return `<span>${who}${esc(previewText(lm))}</span>`;
+}
+function previewText(lm) {
+  return lm.text || (lm.type === 'image' ? '📷 Photo' : lm.type === 'video' ? '🎬 Video'
+    : lm.type === 'audio' ? '🎤 Voice message' : lm.type === 'file' ? '📎 File'
+    : lm.type === 'poll' ? 'Poll' : lm.type === 'quiz' ? 'Quiz' : '');
+}
+
+/* ═══════════ CHATS VIEW ═══════════ */
+let chatQuery = '';
+let chatFilter = 'all';
+
+function renderChatsMid() {
+  const mid = $('#midPanel');
+  const convs = state.convList.filter(c => {
+    if (chatFilter === 'direct' && c.type !== 'dm') return false;
+    if (chatFilter === 'groups' && c.type !== 'group') return false;
+    if (chatQuery) {
+      const hay = `${c.peerName || c.name || ''} ${c.peerUsername || ''} ${c.lastMessage?.text || ''}`.toLowerCase();
+      return hay.includes(chatQuery.toLowerCase());
+    }
+    return true;
+  });
+
+  mid.innerHTML = `
+    <div class="mid-head">
+      <div class="searchbar-row" style="display:flex;gap:8px">
+        <div class="searchbar grow">
+          ${icon('search')}
+          <input type="text" id="chatSearch" placeholder="Search chats…" value="${esc(chatQuery)}"/>
+        </div>
+        <button class="icon-btn" data-avatar-menu title="Account" style="background:var(--pale);border:1px solid var(--glass-border)">
+          ${avatarHTML({ displayName: state.me?.displayName, photoURL: state.me?.photoURL, username: state.me?.username }, 'xs')}
+        </button>
+        <button class="icon-btn" data-compose title="New conversation" style="background:var(--pale);color:var(--primary)">${icon('square-pen')}</button>
+      </div>
+      <div class="filter-row" style="padding:0">
+        <button class="chip ${chatFilter === 'all' ? 'active' : ''}" data-filter="all">All <span class="n">${state.convList.length}</span></button>
+        <button class="chip ${chatFilter === 'direct' ? 'active' : ''}" data-filter="direct">Direct <span class="n">${state.convList.filter(c => c.type === 'dm').length}</span></button>
+        <button class="chip ${chatFilter === 'groups' ? 'active' : ''}" data-filter="groups">Groups <span class="n">${state.convList.filter(c => c.type === 'group').length}</span></button>
+      </div>
+    </div>
+    <div class="list-scroll" id="convList">
+      ${convs.length ? convs.map(convItem).join('')
+      : (chatQuery ? emptyState({ iconName: 'search-x', title: 'No results', text: `Nothing matches “${chatQuery}”.` })
+        : emptyState({
+          iconName: 'message-circle', title: 'No conversations yet',
+          text: 'Find someone by username and start a conversation.',
+          actions: [{ id: 'discover', label: 'Find people' }],
+        }))}
+    </div>`;
+  renderIcons(mid);
+  bindChatsMid(mid);
+}
+
+function convItem(c) {
+  const uid = state.user.uid;
+  const unread = c.unread?.[uid] || 0;
+  const isGroup = c.type === 'group';
+  const avData = isGroup
+    ? { displayName: c.name, photoURL: c.photoURL, username: c.name }
+    : { displayName: c.peerName || 'Loading…', photoURL: c.peerPhoto, username: c.peerUsername };
+  const lm = c.lastMessage;
+  const receipts = !isGroup && lm?.senderId === uid
+    ? `<span class="receipts ${((c.readAt?.[(c.participants || []).find(p => p !== uid)] || 0) >= (lm.createdAt || 0)) ? 'read' : ''}">${icon('check-check')}</span>` : '';
+  return `<button class="item" data-conv="${esc(c.id)}" data-type="${c.type}">
+    ${avatarHTML(avData, '', !isGroup && c.peerOnline)}
+    <span class="item-body">
+      <span class="item-name">${esc(isGroup ? c.name : c.peerName || 'Loading…')}</span>
+      <span class="item-preview ellipsis">${convSubtitle(c)}</span>
+    </span>
+    <span class="item-side">
+      <span class="item-time">${lm?.createdAt ? listTime(lm.createdAt) : ''}</span>
+      ${unread ? `<span class="unread-pill">${unread > 99 ? '99+' : unread}</span>` : receipts}
+    </span>
+  </button>`;
+}
+
+function bindChatsMid(mid) {
+  const search = $('#chatSearch', mid);
+  search.oninput = debounce(e => { chatQuery = e.target.value; renderChatsMid(); }, 160);
+  $$('[data-filter]', mid).forEach(b => b.onclick = () => { chatFilter = b.dataset.filter; renderChatsMid(); });
+  $('[data-compose]', mid).onclick = composeDialog;
+  $$('[data-conv]', mid).forEach(b => b.onclick = () => {
+    const conv = state.convList.find(c => c.id === b.dataset.conv);
+    if (conv) openConversation(conv);
+  });
+  $('[data-es-action="discover"]', mid)?.addEventListener('click', () => go('discover'));
+}
+
+async function openConversation(conv) {
+  bus.emit('nav:go', 'chats');
+  chatFilter = 'all';
+  await chat.setActiveConversation(conv);
+  renderMid();
+  /* mark read */
+  const uid = state.user.uid;
+  if (conv.unread?.[uid]) {
+    const { markConvRead } = await import('./database.js');
+    markConvRead(conv.id, conv).catch(() => {});
+    conv.unread[uid] = 0;
+    state.unread.chats = state.convList.reduce((n, c) => n + (c.unread?.[uid] || 0), 0);
+    updateBadges();
+  }
+}
+
+async function openConversationById(id) {
+  const known = state.convList.find(c => c.id === id);
+  if (known) return openConversation(known);
+  try {
+    const s = await getDoc(doc(db, 'conversations', id));
+    if (!s.exists()) { toast('Conversation not found', 'error'); return; }
+    const data = { id: s.id, ...s.data() };
+    if (data.type === 'dm') {
+      const peerUid = (data.participants || []).find(p => p !== state.user.uid);
+      if (peerUid) { await userById(peerUid); await openDm(peerUid); return openConversation({ ...data, peerUid }); }
+    }
+    openConversation(data);
+  } catch (e) { toast('Can\'t open that conversation', 'error'); }
+}
+
+/* compose: start a new conversation */
+function composeDialog() {
+  const m = openModal({
+    title: 'New conversation',
+    body: `
+      <label class="field" style="background:var(--surface)">
+        <span class="field-ico">${icon('at-sign')}</span>
+        <input id="cmpUser" placeholder="Message someone by username…" spellcheck="false" autocomplete="off"/>
+      </label>
+      <div id="cmpResult"></div>
+      <div style="font-size:12.5px;font-weight:700;color:var(--text-2);margin:14px 0 6px">YOUR FRIENDS</div>
+      <div id="cmpFriends">${state.friends.length
+      ? state.friends.map(f => `
+          <button class="item" data-fuid="${esc(f.uid)}">
+            ${avatarHTML(f, 'sm', f.online && isRecentlyActive(f) && f.settings?.showOnline !== false)}
+            <span class="item-body"><span class="item-name">${esc(f.displayName)}</span><span class="item-preview">@${esc(f.username)}</span></span>
+          </button>`).join('')
+      : `<p class="muted" style="font-size:13.5px;margin:4px 0">No friends yet — search a username above or add friends from Discover.</p>`}</div>`,
+  });
+  const input = $('#cmpUser', m.el);
+  let found = null;
+  input.oninput = debounce(async () => {
+    const box = $('#cmpResult', m.el);
+    const u = input.value.trim().toLowerCase().replace(/^@/, '');
+    found = null;
+    if (!u) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="skeleton" style="height:56px;border-radius:14px"></div>`;
+    try { found = await getUserByUsername(u); } catch { found = null; }
+    if (!found) { box.innerHTML = ''; return; }
+    if (found.uid === state.user.uid || (state.blocked || []).includes(found.uid)) { box.innerHTML = ''; return; }
+    box.innerHTML = `<button class="item" data-found>${avatarHTML(found, 'sm', found.online && isRecentlyActive(found))}
+      <span class="item-body"><span class="item-name">${esc(found.displayName)}</span><span class="item-preview">@${esc(found.username)}${state.friends.some(f => f.uid === found.uid) ? '' : ' · not in friends yet'}</span></span></button>`;
+    $('[data-found]', box).onclick = () => startDmWith(found);
+    renderIcons(box);
+  }, 300);
+  $$('[data-fuid]', m.el).forEach(b => b.onclick = () => {
+    const f = state.friends.find(x => x.uid === b.dataset.fuid);
+    if (f) startDmWith(f);
+  });
+  async function startDmWith(profile) {
+    m.close();
+    const conv = await openDm(profile.uid);
+    openConversation({ ...conv, peerUid: profile.uid });
+  }
+}
+
+/* ═══════════ DISCOVER VIEW ═══════════ */
+let discoverQuery = '';
+let discoverResults = [];
+let discoverGroups = [];
+let discoverSel = null; // {kind:'user'|'group', data}
+
+async function renderDiscoverMid() {
+  const mid = $('#midPanel');
+  mid.innerHTML = `
+    <div class="mid-head">
+      <div class="mid-topline"><h2 class="mid-title">Discover</h2></div>
+      <div class="searchbar">
+        ${icon('search')}
+        <input type="text" id="discSearch" placeholder="Search by username…" value="${esc(discoverQuery)}"/>
+      </div>
+    </div>
+    <div class="list-scroll" id="discList">
+      <div style="font-size:12px;font-weight:700;color:var(--text-2);padding:8px 12px 4px">PEOPLE</div>
+      <div id="discPeople">${skeletonList(3)}</div>
+      <div style="font-size:12px;font-weight:700;color:var(--text-2);padding:14px 12px 4px">PUBLIC GROUPS</div>
+      <div id="discGroups">${skeletonList(2)}</div>
+    </div>`;
+  renderIcons(mid);
+  const input = $('#discSearch', mid);
+  input.oninput = debounce(async () => {
+    discoverQuery = input.value;
+    await runDiscoverSearch();
+  }, 300);
+  await runDiscoverSearch();
+}
+
+async function runDiscoverSearch() {
+  const { searchUsernames, discoverableGroups } = await import('./database.js');
+  const peopleBox = $('#discPeople');
+  const groupBox = $('#discGroups');
+  try {
+    discoverResults = discoverQuery.trim() ? await searchUsernames(discoverQuery) : state.friends;
+    discoverGroups = await discoverableGroups();
+  } catch (e) {
+    peopleBox.innerHTML = `<div class="picker-note">${icon('wifi-off')}<div>Couldn't search right now. ${esc(e.message || '')}</div></div>`;
+    groupBox.innerHTML = '';
+    renderIcons(peopleBox);
+    return;
+  }
+  peopleBox.innerHTML = discoverResults.length ? discoverResults.map(u => `
+    <button class="item" data-duser="${esc(u.uid)}">
+      ${avatarHTML(u, '', u.online && isRecentlyActive(u) && u.settings?.showOnline !== false)}
+      <span class="item-body">
+        <span class="item-name">${esc(u.displayName)}${state.friends.some(f => f.uid === u.uid) ? '' : ''}</span>
+        <span class="item-preview">@${esc(u.username)}${u.bio ? ` · ${esc(u.bio.slice(0, 34))}` : ''}</span>
+      </span>
+      ${state.friends.some(f => f.uid === u.uid) ? '<span class="member-role">Friend</span>' : ''}
+    </button>`).join('')
+    : `<div class="empty-state" style="padding:18px"><p style="margin:0">No ${discoverQuery ? 'results' : 'suggestions'} — type a username to find people.</p></div>`;
+  groupBox.innerHTML = discoverGroups.length ? discoverGroups.map(g => `
+    <button class="item" data-dgroup="${esc(g.id)}">
+      ${avatarHTML({ displayName: g.name, photoURL: g.photoURL, username: g.name }, '')}
+      <span class="item-body">
+        <span class="item-name">${esc(g.name)}</span>
+        <span class="item-preview">${(g.members || []).length} members${g.description ? ` · ${esc(g.description.slice(0, 30))}` : ''}</span>
+      </span>
+    </button>`).join('')
+    : `<div class="empty-state" style="padding:18px"><p style="margin:0">No public groups right now — create one from the Groups tab!</p></div>`;
+  renderIcons(peopleBox); renderIcons(groupBox);
+  $$('[data-duser]', peopleBox).forEach(b => b.onclick = () => {
+    discoverSel = { kind: 'user', data: discoverResults.find(u => u.uid === b.dataset.duser) };
+    renderDiscoverWorkspace();
+  });
+  $$('[data-dgroup]', groupBox).forEach(b => b.onclick = () => {
+    discoverSel = { kind: 'group', data: discoverGroups.find(g => g.id === b.dataset.dgroup) };
+    renderDiscoverWorkspace();
+  });
+}
+
+function renderDiscoverWorkspace() {
+  const ws = $('#workspace');
+  ws.classList.add('deco');
+  if (!discoverSel) {
+    ws.innerHTML = emptyState({
+      iconName: 'compass', title: 'Find people and communities',
+      text: 'Search a username to find people, or explore public groups you can join.',
+    });
+    return;
+  }
+  const d = discoverSel;
+  if (d.kind === 'user') {
+    const u = d.data;
+    const isFriend = state.friends.some(f => f.uid === u.uid);
+    ws.innerHTML = `
+      <div class="page-wrap scroll-y"><div class="page-narrow">
+        <div class="card">
+          <div class="profile-hero">
+            ${avatarHTML(u, '', u.online && isRecentlyActive(u) && u.settings?.showOnline !== false)}
+            <div class="profile-id grow">
+              <h2>${esc(u.displayName)}</h2>
+              <div class="uname">@${esc(u.username)}</div>
+              ${u.bio ? `<div class="bio">${esc(u.bio)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            ${isFriend ? `<button class="btn btn-primary btn-sm" data-d-msg>${icon('message-circle')} Message</button>` : ''}
+            ${!isFriend ? `<button class="btn btn-primary btn-sm" data-d-add>${icon('user-plus')} Add friend</button>` : ''}
+            <button class="btn btn-secondary btn-sm" data-d-report>${icon('flag')} Report</button>
+          </div>
+        </div>
+      </div></div>`;
+    renderIcons(ws);
+    $('[data-d-msg]', ws)?.addEventListener('click', async () => {
+      const conv = await openDm(u.uid);
+      openConversation({ ...conv, peerUid: u.uid });
+    });
+    $('[data-d-add]', ws)?.addEventListener('click', async () => {
+      const { sendFriendRequest } = await import('./database.js');
+      try {
+        const res = await sendFriendRequest(u);
+        toast(res.instant ? `${u.displayName} is now your friend` : `Request sent to ${u.displayName}`, 'success');
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    $('[data-d-report]', ws)?.addEventListener('click', async () => {
+      const { reportTarget } = await import('./database.js');
+      await reportTarget({ targetType: 'user', targetId: u.uid, reason: 'Reported from Discover' });
+      toast('Report submitted', 'success');
+    });
+  } else {
+    const g = d.data;
+    ws.innerHTML = `
+      <div class="page-wrap scroll-y"><div class="page-narrow">
+        <div class="card">
+          <div class="profile-hero">
+            ${avatarHTML({ displayName: g.name, photoURL: g.photoURL, username: g.name }, '')}
+            <div class="profile-id grow">
+              <h2>${esc(g.name)}</h2>
+              <div class="uname">Public group · ${(g.members || []).length} members</div>
+              ${g.description ? `<div class="bio">${esc(g.description)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <button class="btn btn-primary btn-sm" data-d-join>${icon('users-round')} ${g.joinApproval ? 'Request to join' : 'Join group'}</button>
+        </div>
+      </div></div>`;
+    renderIcons(ws);
+    $('[data-d-join]', ws).onclick = async () => {
+      try {
+        if (g.joinApproval) {
+          await requestToJoinGroup(g);
+          toast(`Join request sent to the owner of “${g.name}”`, 'success');
+        } else {
+          await joinPublicGroup(g);
+          toast(`Welcome to “${g.name}”!`, 'success');
+          go('chats');
+          const conv = state.convList.find(c => c.id === g.id);
+          if (conv) openConversation(conv);
+        }
+      } catch (e) { toast(e.message, 'error'); }
+    };
+  }
+}
+
+/* ═══════════ ROUTING ═══════════ */
+function renderMid() {
+  switch (state.view) {
+    case 'chats': renderChatsMid(); break;
+    case 'friends': friendsView.renderMid(); break;
+    case 'groups': groupsView.renderMid(); break;
+    case 'discover': renderDiscoverMid(); break;
+    case 'notifications': notificationsView.renderMid(); break;
+    case 'profile': profileView.render(); break;
+    case 'settings': settingsView.render(); break;
+  }
+}
+function renderWorkspace() {
+  switch (state.view) {
+    case 'chats':
+      if (state.activeConv) { /* chat already rendered */ }
+      else {
+        const ws = $('#workspace');
+        ws.classList.add('deco');
+        ws.innerHTML = `
+          <div class="empty-state" style="height:100%">
+            <span class="logo-mark lg" data-logo></span>
+            <h3 style="margin-top:12px">Welcome to GeeChat</h3>
+            <p>Select a conversation, or find someone new to start chatting.</p>
+            <button class="btn btn-primary btn-sm" data-es-action="discover">Find people</button>
+          </div>`;
+        paintLogos(ws);
+        renderIcons(ws);
+        $('[data-es-action="discover"]', ws)?.addEventListener('click', () => go('discover'));
+      }
+      break;
+    case 'friends': friendsView.renderWorkspace(); break;
+    case 'groups': groupsView.renderWorkspace(); break;
+    case 'discover': renderDiscoverWorkspace(); break;
+    case 'notifications': notificationsView.renderWorkspace(); break;
+  }
+}
+let renderQueued = false;
+function renderCurrent() {
+  if (!booted || renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    if (state.view === 'chats') {
+      renderMid();
+      if (!state.activeConv) renderWorkspace();
+    } else if (state.view === 'profile' || state.view === 'settings') {
+      renderMid();
+    } else {
+      renderMid();
     }
     updateBadges();
-    if (activeView === 'chats') renderChatsList();
-    else if (activeView === 'groups') renderGroupsPanel();
-  });
-
-  initNotifications({
-    onUnreadChange: (n) => {
-      setBadge(['#navNotifBadge', '#mNotifBadge'], n);
-    },
-  });
-  watchFriendRequests();
-  initPWA();
-  wireOnlineBanner();
-  wireNav();
-  window.addEventListener('conv-closed', () => { if (activeView === 'chats') renderWorkspacePlaceholder(); });
-  window.addEventListener('conv-opened', () => { if (activeView === 'chats') renderChatsList(); updateBadges(); });
-
-  const storedConv = sessionStorage.getItem('geechat.activeConv');
-  setView('chats');
-  if (storedConv && store.conversations.has(storedConv)) openConversation(storedConv);
-  window.addEventListener('beforeunload', () => {
-    if (store.uid) {
-      sessionStorage.setItem('geechat.activeConv', store.activeConvId || '');
-      teardown();
-    }
+    updateHeaderBits();
   });
 }
+function renderAll() { renderMid(); renderWorkspace(); renderIcons(document); updateBadges(); }
 
-function watchFriendRequests() {
-  const q = query(collection(fb.db, 'friendRequests'), where('toUid', '==', store.uid), where('status', '==', 'pending'));
-  unsubFriendReqs?.();
-  try {
-    unsubFriendReqs = onSnapshot(q, snap => {
-      store.incomingRequests = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      setBadge(['#navFriendBadge', '#mFriendBadge'], store.incomingRequests.length);
-      if (activeView === 'friends') rerenderFriends();
-      if (activeView === 'groups') renderGroupsPanel();
-    }, (e) => console.warn('friend request listener:', e?.code));
-  } catch (e) { console.warn('friend request listener unavailable:', e?.code); }
-}
-
-// ---------- navigation ----------
-function wireNav() {
-  qsa('.nav-item, .mnav-item').forEach(btn => {
-    btn.addEventListener('click', () => setView(btn.dataset.view));
-  });
-}
-
-function setView(view) {
-  activeView = view;
-  qsa('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-  qsa('.mnav-item').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-  if (view !== 'chats' && window.innerWidth <= 900) closeConversation();
-  switch (view) {
-    case 'chats': renderChatsPanel(); break;
-    case 'friends': renderFriendsPanel(); break;
-    case 'groups': renderGroupsPanel(); break;
-    case 'discover': renderDiscoverPanel(); break;
-    case 'notifications': renderNotificationsPanel(); break;
-    case 'profile': renderProfilePanel(); break;
-    case 'settings': renderSettingsPanel(); break;
+function go(view) {
+  state.view = view;
+  $$('#railNav .rail-btn, .tabbar .rail-btn').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  if (view !== 'chats') {
+    $('#workspace').classList.remove('open');
+    chat.teardownChat();
+    state.activeConv = null;
   }
+  renderMid();
+  if (view === 'chats') renderWorkspace();
+  if (view === 'friends') friendsView.render();
+  if (view === 'groups') groupsView.render();
+  if (view === 'notifications') notificationsView.render();
+  if (view === 'profile') profileView.render();
+  if (view === 'settings') settingsView.render();
+  if (view === 'discover') renderDiscoverMid();
 }
+bus.on('nav:go', view => go(view));
 
-// ---------- chats panel ----------
-function renderChatsPanel() {
-  const panel = qs('#panelContent');
-  panel.innerHTML = '';
-  const search = el('input', { type: 'search', placeholder: 'Search chats…', oninput: (e) => { convSearch = e.target.value.toLowerCase(); renderChatsList(); } });
-  const head = el('div', { class: 'panel-head' },
-    el('div', { class: 'panel-tools' },
-      el('div', { class: 'search-box' }, icon('search'), search),
-      el('button', { class: 'icon-btn accent', title: 'New conversation', 'aria-label': 'New conversation', onclick: () => setView('discover') }, icon('square-pen')),
-    ),
-    el('div', { class: 'filters' },
-      filterChip('all', 'All'),
-      filterChip('direct', 'Direct'),
-      filterChip('groups', 'Groups'),
-    ),
-  );
-  panel.append(head, el('div', { class: 'conv-list scroll-y', id: 'convList' }));
-  renderChatsList();
-  hydrateIcons(panel);
-  if (!store.activeConvId) renderWorkspacePlaceholder();
-}
-
-function renderWorkspacePlaceholder() {
-  const ws = qs('#wsContent');
-  if (!ws || store.activeConvId) return;
-  ws.innerHTML = '';
-  ws.append(el('div', { class: 'empty-state' },
-    el('div', { class: 'es-icon' }, icon('message-circle')),
-    el('h3', { text: 'Select a conversation' }),
-    el('p', { text: 'Pick a chat from the list, or discover someone new and say hello.' }),
-    el('button', { class: 'btn-primary', onclick: () => setView('discover') }, icon('search'), el('span', { text: 'Find people' })),
-  ));
-  hydrateIcons(ws);
-}
-
-function filterChip(key, label) {
-  const counts = { all: store.conversations.size, direct: [...store.conversations.values()].filter(c => c.type === 'dm').length, groups: [...store.conversations.values()].filter(c => c.type === 'group').length };
-  return el('button', { class: `chip${convFilter === key ? ' active' : ''}`, onclick: () => { convFilter = key; renderChatsPanel(); } },
-    label, el('b', { text: String(counts[key]) }));
-}
-
-function renderChatsList() {
-  const list = qs('#convList');
-  if (!list) return;
-  list.innerHTML = '';
-  let convs = [...store.conversations.values()].sort((a, b) => tsVal(b.updatedAt) - tsVal(a.updatedAt));
-  if (convFilter === 'direct') convs = convs.filter(c => c.type === 'dm');
-  if (convFilter === 'groups') convs = convs.filter(c => c.type === 'group');
-  if (convSearch) {
-    convs = convs.filter(c => convTitle(c).toLowerCase().includes(convSearch) || (c.lastMessage?.text || '').toLowerCase().includes(convSearch));
-  }
-
-  if (!store.conversations.size) {
-    list.append(el('div', { class: 'empty-state' },
-      el('div', { class: 'es-icon' }, icon('message-circle')),
-      el('h3', { text: 'No conversations yet' }),
-      el('p', { text: 'Find someone by username and start a conversation.' }),
-      el('button', { class: 'btn-primary', onclick: () => setView('discover') }, icon('search'), el('span', { text: 'Find people' })),
-    ));
-    hydrateIcons(list);
-    return;
-  }
-  if (!convs.length) {
-    list.append(el('div', { class: 'empty-state' },
-      el('div', { class: 'es-icon' }, icon('search')),
-      el('h3', { text: 'No matching conversations' }),
-      el('p', { text: 'Try a different search term or filter.' }),
-    ));
-    hydrateIcons(list);
-    return;
-  }
-
-  for (const c of convs) list.append(convRow(c));
-  hydrateIcons(list);
-}
-
-function convTitle(c) {
-  if (c.type === 'group') return c.group?.name || 'Group';
-  return store.users.get(c.participants.find(p => p !== store.uid))?.displayName || 'User';
-}
-
-function convRow(c) {
-  const other = c.type === 'dm' ? store.users.get(c.participants.find(p => p !== store.uid)) : null;
-  const unread = c.unread?.[store.uid] || 0;
-  const mine = c.lastMessage?.senderId === store.uid;
-  const active = (window.innerWidth <= 900 ? sessionStorage.getItem('geechat.activeConv') : store.activeConvId) === c.id;
-  const av = c.type === 'group'
-    ? (c.group?.photoURL ? avatarEl({ displayName: c.group.name, photoURL: c.group.photoURL }, 48) : avatarEl({ displayName: c.group?.name || 'G' }, 48))
-    : avatarEl(other || { displayName: '?' }, 48, { presence: other?.online && other?.settings?.showOnline !== false });
-
-  const timeEl = el('span', { class: 'conv-time' });
-  if (mine && c.lastMessage) {
-    const read = c.readAt && c.readAt[otherOrOwner(c)] && tsVal(c.readAt[otherOrOwner(c)]) >= tsVal(c.lastMessage.createdAt);
-    const delivered = c.deliveredAt?.[otherOrOwner(c)];
-    timeEl.classList.add(read ? 'read' : '');
-    timeEl.append(icon(read || delivered ? 'check-check' : 'check', 'ic-14'));
-  }
-  if (c.lastMessage?.createdAt) timeEl.append(el('span', { text: fmtTime(c.lastMessage.createdAt) }));
-
-  const preview = el('div', { class: `conv-preview${unread ? ' unread' : ''}` });
-  if (!c.lastMessage) preview.textContent = c.type === 'group' ? 'New group' : 'Say hello 👋';
-  else preview.textContent = c.lastMessage.senderId === store.uid ? `You: ${c.lastMessage.text}` : (c.type === 'group' ? `${store.users.get(c.lastMessage.senderId)?.displayName?.split(' ')[0] || 'Someone'}: ${c.lastMessage.text}` : c.lastMessage.text);
-
-  const row = el('div', { class: `conv-item${active ? ' active' : ''}` },
-    el('div', { class: 'conv-av' }, av),
-    el('div', { class: 'conv-mid' },
-      el('div', { class: 'conv-name', text: convTitle(c) + (c.type === 'group' ? '' : '') }),
-      preview,
-    ),
-    el('div', { class: 'conv-side' }, timeEl, unread ? el('b', { class: 'conv-unread', text: String(unread) }) : null),
-  );
-  row.addEventListener('click', () => {
-    primeAudio();
-    openConversation(c.id);
-    sessionStorage.setItem('geechat.activeConv', c.id);
-  });
-  return row;
-}
-function otherOrOwner(c) {
-  if (c.type === 'dm') return c.participants.find(p => p !== store.uid);
-  return c.group?.ownerId;
-}
-
-// ---------- discover ----------
-async function renderDiscoverPanel() {
-  const panel = qs('#panelContent');
-  panel.innerHTML = '';
-  const search = el('input', { type: 'search', placeholder: 'Search people by username…' });
-  const results = el('div', { class: 'conv-list scroll-y' });
-  const head = el('div', { class: 'panel-head' },
-    el('h1', { text: 'Discover' }),
-    el('div', { class: 'head-sub', text: 'Find people and public groups' }),
-    el('div', { class: 'panel-tools' }, el('div', { class: 'search-box' }, icon('search'), search)),
-  );
-  panel.append(head, results);
-
-  const renderDefault = async () => {
-    results.innerHTML = '';
-    results.append(el('div', { class: 'mini-title', style: 'padding:10px 14px 2px;', text: 'Public groups' }));
-    const groups = await discoverGroups().catch(() => []);
-    if (!groups.length) {
-      results.append(el('div', { class: 'empty-state' },
-        el('div', { class: 'es-icon' }, icon('compass')),
-        el('h3', { text: 'Nothing to discover yet' }),
-        el('p', { text: 'Search for a person by their username above, or create a public group for others to find.' }),
-        el('button', { class: 'btn-primary', onclick: () => import('./groups.js').then(m => m.openGroupCreator()) }, icon('plus'), el('span', { text: 'Create a group' })),
-      ));
-    } else {
-      for (const g of groups) {
-        results.append(el('div', { class: 'user-row' },
-          g.group?.photoURL ? avatarEl({ displayName: g.group.name, photoURL: g.group.photoURL }, 48) : avatarEl({ displayName: g.group?.name || 'G' }, 48),
-          el('div', { class: 'ur-mid' },
-            el('b', { text: g.group?.name }),
-            el('div', { class: 'group-meta' },
-              el('span', {}, icon('users', 'ic-14'), el('span', { text: `${(g.participants || []).length} members` })),
-              g.group?.description ? el('span', { text: g.group.description.slice(0, 60) }) : null,
-            ),
-          ),
-          el('div', { class: 'ur-actions' },
-            el('button', { class: 'btn-small', onclick: async () => {
-              try {
-                await ensureJoinRequest(g);
-                toast('Request sent', `The owner of “${g.group?.name}” will review your request.`);
-              } catch (err) { toast('Could not join', err.message, { error: true }); }
-            } }, 'Ask to join'),
-          ),
-        ));
-      }
-    }
-    hydrateIcons(results);
+function bindRail() {
+  $$('#railNav .rail-btn').forEach(b => b.onclick = () => go(b.dataset.view));
+  $('#railTheme').onclick = () => {
+    /* cycle auto → light → dark → auto */
+    const order = ['auto', 'light', 'dark'];
+    const next = order[(order.indexOf(themePref()) + 1) % 3];
+    applyTheme(next, { persist: true });
+    saveSettings({ theme: next }).catch(() => {});
+    toast(next === 'auto' ? 'Theme: automatic (day light / night dark)' : `Theme: ${next}`, 'info', 1800);
   };
-
-  let deb;
-  search.addEventListener('input', () => {
-    clearTimeout(deb);
-    deb = setTimeout(async () => {
-      const term = search.value.trim();
-      if (!term) return renderDefault();
-      results.innerHTML = '';
-      results.append(el('div', { class: 'mini-title', style: 'padding:10px 14px 2px;', text: 'People' }));
-      const users = await searchUsers(term).catch(() => null);
-      if (users === null) {
-        results.append(el('div', { class: 'pk-empty', text: 'Search is unavailable right now.' }));
-        return;
-      }
-      if (!users.length) {
-        results.append(el('div', { class: 'pk-empty', text: `No registered users match “${term}”. Usernames are unique — check the spelling.` }));
-        return;
-      }
-      for (const u of users) {
-        results.append(el('div', { class: 'user-row' },
-          avatarEl(u, 48, { presence: u.online && u.settings?.showOnline !== false }),
-          el('div', { class: 'ur-mid' },
-            el('b', { text: u.displayName }),
-            el('small', { text: `@${u.username}` }),
-            u.bio ? el('small', { text: u.bio.slice(0, 60) }) : null,
-          ),
-          el('div', { class: 'ur-actions' },
-            store.friends.has(u.id) ? el('button', { class: 'btn-small', onclick: async () => {
-              const convId = await ensureDm(u.id);
-              window.__gcOpenConv(convId);
-            } }, icon('message-circle', 'ic-16'), 'Message')
-              : el('button', { class: 'btn-ghost', onclick: () => import('./friends.js').then(m => m.addFriend(u)) }, icon('user-plus', 'ic-16'), 'Add'),
-            el('button', { class: 'icon-btn', title: 'View profile', onclick: () => import('./friends.js').then(m => m.openUserSheet(u)) }, icon('user')),
-          ),
-        ));
-      }
-      hydrateIcons(results);
-    }, 320);
+  $('#installBtn')?.addEventListener('click', async () => {
+    const ep = window.__installEvent;
+    if (!ep) { toast('Use your browser menu → “Install app” to install GeeChat.', 'info', 4200); return; }
+    ep.prompt();
+    const { outcome } = await ep.userChoice;
+    if (outcome === 'accepted') { $('#installBtn').classList.add('hidden'); toast('GeeChat installed!', 'success'); }
+    window.__installEvent = null;
   });
 
-  renderDefault();
+  /* mobile tab bar */
+  const tabbar = document.createElement('div');
+  tabbar.className = 'tabbar';
+  tabbar.innerHTML = ['chats', 'friends', 'groups', 'discover', 'notifications'].map(v => `
+    <button class="rail-btn" data-view="${v}">
+      <span class="rail-ico">${icon(v === 'chats' ? 'message-circle' : v === 'friends' ? 'users' : v === 'groups' ? 'users-round' : v === 'discover' ? 'compass' : 'bell')}</span>
+      <span class="rail-label"></span>
+      <span class="rail-badge red" data-badge="${v}" hidden></span>
+    </button>`).join('');
+  $('#appShell').appendChild(tabbar);
+  $$('.tabbar .rail-btn').forEach(b => b.onclick = () => go(b.dataset.view));
+  renderIcons(tabbar);
 }
 
-// ---------- badges ----------
-function setBadge(selectors, count) {
-  for (const sel of selectors) {
-    const b = qs(sel);
-    if (!b) continue;
-    b.textContent = String(count);
-    b.classList.toggle('hidden', !count);
-  }
-}
 function updateBadges() {
-  const unread = [...store.conversations.values()].reduce((a, c) => a + (c.unread?.[store.uid] || 0), 0);
-  setBadge(['#navChatBadge', '#mChatBadge'], unread);
-  setBadge(['#navFriendBadge', '#mFriendBadge'], store.incomingRequests.length);
+  const uid = state.user.uid;
+  const set = (el, n) => {
+    if (!el) return;
+    el.hidden = !n;
+    el.textContent = n > 99 ? '99+' : n;
+  };
+  set($('#badgeChats'), state.unread.chats);
+  set($('#badgeNotifs'), state.notifs?.filter(n => !n.read).length || 0);
+  set($('#badgeFriends'), state.friendRequests?.length || 0);
+  set($('#badgeGroups'), state.groupInvites?.filter(i => i.kind === 'invite').length || 0);
+  set($('.tabbar [data-badge="chats"]'), state.unread.chats);
+  set($('.tabbar [data-badge="notifications"]'), state.notifs?.filter(n => !n.read).length || 0);
 }
 
-// unread badge also updates when conversations change while another view is open
-window.addEventListener('conv-read', () => updateBadges());
-
-// ---------- offline & PWA ----------
-function wireOnlineBanner() {
-  const banner = qs('#offlineBanner');
-  const update = () => banner.classList.toggle('hidden', navigator.onLine);
-  window.addEventListener('online', () => { update(); toast('Back online', 'Connection restored.', { icon: 'wifi-off' }); });
-  window.addEventListener('offline', update);
-  update();
+function updateHeaderBits() {
+  /* rail install visibility */
+  if (window.__installEvent) $('#installBtn')?.classList.remove('hidden');
 }
 
-let deferredInstall = null;
-function initPWA() {
+/* ═══════════ GLOBAL EVENTS ═══════════ */
+function bindGlobalEvents() {
+  window.addEventListener('online', () => {
+    state.online = true;
+    $('#offlineBar').classList.add('hidden');
+    bus.emit('net:online');
+  });
+  window.addEventListener('offline', () => {
+    state.online = false;
+    $('#offlineBar').classList.remove('hidden');
+  });
+  if (!navigator.onLine) $('#offlineBar').classList.remove('hidden');
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.activeConv) {
+      import('./database.js').then(({ markConvRead }) => markConvRead(state.activeConv.id, state.activeConv).catch(() => {}));
+    }
+  });
+
+  /* avatar + quick actions on mobile chats panel */
+  document.addEventListener('click', e => {
+    const avBtn = e.target.closest('[data-avatar-menu]');
+    if (avBtn) {
+      const items = [
+        { icon: 'circle-user', label: 'Profile', onClick: () => go('profile') },
+        { icon: 'settings', label: 'Settings', onClick: () => go('settings') },
+        '-',
+        { icon: 'log-out', label: 'Sign out', danger: true, onClick: async () => {
+          if (await confirmDialog({ title: 'Sign out', message: 'Sign out of GeeChat on this device?', okLabel: 'Sign out' })) await signOut(auth);
+        } },
+      ];
+      if (window.__installEvent) items.splice(2, 0, { icon: 'download', label: 'Install app', onClick: () => $('#installBtn').click() });
+      contextMenu(items, avBtn);
+    }
+  });
+
+  /* PWA install prompt */
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    window.__installEvent = e;
+    $('#installBtn')?.classList.remove('hidden');
+  });
+
+  /* service worker + update toast */
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').then(reg => {
       reg.addEventListener('updatefound', () => {
         const nw = reg.installing;
         nw?.addEventListener('statechange', () => {
           if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-            qs('#updateBanner').classList.remove('hidden');
+            toast('A new version of GeeChat is ready', 'info', 8000, {
+              label: 'Reload', onClick: () => location.reload(),
+            });
           }
         });
       });
-    }).catch(() => { /* PWA optional */ });
+    }).catch(() => { /* SW optional (e.g. plain file://) */ });
   }
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault();
-    deferredInstall = e;
-    showInstallCard();
+
+  /* expose chat app helpers */
+  window.app = {
+    renderMid, renderWorkspace,
+    openConversation, openConversationById,
+    openConvInfo,
+    leaveGroupFlow,
+  };
+}
+
+/* conversation info: dm → friend profile, group → group management */
+function openConvInfo(conv) {
+  if (conv.type === 'dm') {
+    const uid = conv.peerUid || (conv.participants || []).find(p => p !== state.user.uid);
+    go('friends');
+    friendsView.render();
+    const btn = $(`#friendsList [data-friend="${uid}"]`);
+    if (btn) btn.click();
+    else friendsView.renderWorkspace();
+  } else {
+    const g = state.groups.find(x => x.id === conv.id) || conv;
+    go('groups');
+    groupsView.render();
+    const btn = $(`#groupList [data-group="${g.id}"]`);
+    if (btn) btn.click();
+  }
+}
+
+async function leaveGroupFlow(group) {
+  const ok = await confirmDialog({
+    title: 'Leave group',
+    message: `Leave “${group.name}”?${group.ownerId === state.user.uid ? ' As owner, leadership passes to another admin or member.' : ''}`,
+    okLabel: 'Leave group', danger: true,
   });
-  qs('#updateReloadBtn')?.addEventListener('click', () => location.reload());
+  if (!ok) return;
+  const { leaveGroup } = await import('./database.js');
+  await leaveGroup(group);
+  $('#workspace').classList.remove('open');
+  chat.teardownChat();
+  state.activeConv = null;
+  go('groups');
+  toast(`You left “${group.name}”`, 'success', 2000);
 }
-function showInstallCard() {
-  if (qs('#installCard')) return;
-  const card = el('div', { class: 'install-card', id: 'installCard' },
-    el('span', { class: 'ic-install' }, icon('logomark')),
-    el('div', { style: 'flex:1;' },
-      el('b', { text: 'Install GeeChat' }),
-      el('small', { text: 'Add GeeChat to your device for a full-screen experience.' })),
-    el('button', { class: 'btn-small', onclick: async () => {
-      deferredInstall.prompt();
-      await deferredInstall.userChoice;
-      deferredInstall = null;
-      card.remove();
-    } }, 'Install'),
-    el('button', { class: 'icon-btn plain', 'aria-label': 'Dismiss', onclick: () => card.remove() }, icon('x')),
-  );
-  document.body.append(card);
-  hydrateIcons(card);
-}
+
+/* ═══════════ WELCOME SCREEN BOOT ═══════════ */
+applyTheme(themePref());
+paintLogos(document);
+renderIcons(document);
+initAuthScreen();
