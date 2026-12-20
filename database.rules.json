@@ -1,0 +1,33 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    /* per-user presence nodes — anyone signed in can read (needed to show
+       connection state inside games), only the owner can write theirs */
+    "presence": {
+      ".read": "auth != null",
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    },
+
+    /* live connection flags for game rooms (instant disconnect detection) */
+    "rooms": {
+      "$roomId": {
+        ".read": "auth != null",
+        "conn": {
+          ".read": "auth != null",
+          "$uid": {
+            ".write": "auth != null && auth.uid === $uid"
+          }
+        }
+      }
+    },
+
+    "ping": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    }
+  }
+}

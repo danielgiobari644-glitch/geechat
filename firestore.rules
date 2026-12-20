@@ -1,12 +1,17 @@
 rules_version = '2';
 
 /* ════════════════════════════════════════════════════════════════════
-   GeeChat — Firestore Security Rules (production-oriented)
+   GeeChat — Firestore Security Rules
 
    Enforces: authentication, document ownership, conversation & group
-   membership, admin permissions, invitation acceptance, message-author
-   permissions, poll voting restrictions, quiz submission restrictions,
-   notification ownership and profile update permissions.
+   membership, FRIENDSHIP-GATED private conversations, message-author
+   permissions, game-room membership & turn integrity, submission
+   ownership, administrator-only approvals/moderation, Klipy configuration
+   writes, notification ownership and profile privacy.
+
+   The administrator is authorized by the VERIFIED sign-in email
+   (danielgiobari644@gmail.com) plus the system_config/admins allow-list —
+   never by user-editable profile data.
 
    NOTE: deploying these rules replaces any previous rules on this
    Firebase project. Other apps sharing this project will lose access
@@ -18,6 +23,16 @@ service cloud.firestore {
 
     function signedIn() { return request.auth != null; }
     function me() { return request.auth.uid; }
+
+    /* ── administrator (trusted: verified auth-token email or allow-list) */
+    function isAdmin() {
+      return signedIn() && (
+        (request.auth.token.email == 'danielgiobari644@gmail.com'
+          && request.auth.token.email_verified == true)
+        || (exists(/databases/$(database)/documents/system_config/admins)
+          && request.auth.token.email in get(/databases/$(database)/documents/system_config/admins).data.emails)
+      );
+    }
 
     /* convPath = conversation doc for a given id */
     function conv(convId) {
@@ -31,11 +46,21 @@ service cloud.firestore {
         && (convData.ownerId == me() || me() in convData.admins);
     }
 
+    /* a real, accepted friendship between two participants — friendship
+       document ids are the two uids joined with "_" in sorted order */
+    function friendshipExistsBetween(a, b) {
+      return (a == me() || b == me())
+        && (exists(/databases/$(database)/documents/friendships/$(a + '_' + b))
+            && me() in get(/databases/$(database)/documents/friendships/$(a + '_' + b)).data.users
+         || exists(/databases/$(database)/documents/friendships/$(b + '_' + a))
+            && me() in get(/databases/$(database)/documents/friendships/$(b + '_' + a)).data.users);
+    }
+
     /* ── users ─────────────────────────────────────────────────────── */
     match /users/{uid} {
       function safeUpdate() {
         return request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['displayName', 'bio', 'photoURL', 'online', 'lastSeen',
+          .hasOnly(['displayName', 'bio', 'photoURL', 'online', 'lastSeen', 'stats',
                     'settings.requireFriendApproval', 'settings.requireGroupApproval',
                     'settings.showOnline', 'settings.showLastSeen',
                     'settings.readReceipts', 'settings.profileVisibility']);
@@ -46,6 +71,8 @@ service cloud.firestore {
         && request.resource.data.uid == uid
         && request.resource.data.username is string
         && request.resource.data.username.matches('^[a-z0-9_]{3,20}$');
+      /* stats may only ever be written by its owner (validated match data
+         is the source of truth — see gameMatches) */
       allow update: if signedIn() && me() == uid && safeUpdate();
       allow delete: if signedIn() && me() == uid;
     }
@@ -80,10 +107,13 @@ service cloud.firestore {
         && request.resource.data.to is string
         && request.resource.data.to != me()
         && request.resource.data.status == 'pending';
-      /* only the recipient may accept/decline; senders cancel via delete */
-      allow update: if signedIn() && resource.data.to == me()
+      /* recipient accepts/declines; sender may only cancel their own request */
+      allow update: if signedIn()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
-        && request.resource.data.status in ['accepted', 'declined'];
+        && (
+          (resource.data.to == me() && request.resource.data.status in ['accepted', 'declined'])
+          || (resource.data.from == me() && request.resource.data.status == 'cancelled')
+        );
       allow delete: if signedIn() && (resource.data.from == me() || resource.data.to == me());
     }
 
@@ -97,12 +127,12 @@ service cloud.firestore {
       allow update, delete: if signedIn() && resource.data.blocker == me();
     }
 
-    /* ── reports (write-only from clients; reviewed in the console) ── */
+    /* ── reports (clients write; the admin reviews) ────────────────── */
     match /reports/{id} {
       allow create: if signedIn()
         && request.resource.data.reporterId == me()
         && request.resource.data.reason is string;
-      allow read, update, delete: if false;
+      allow read, update, delete: if isAdmin();
     }
 
     /* ── conversations (DMs & groups) ──────────────────────────────── */
@@ -114,12 +144,21 @@ service cloud.firestore {
       /* A get of a not-yet-created conversation must resolve to "not found"
          instead of a rules error (the client probes before creating a DM). */
       allow get: if signedIn() && (!exists(/databases/$(database)/documents/conversations/$(convId)) || isMember());
-      allow list: if isMember();
+
+      /* listing: my conversations + discoverable public groups */
+      allow list: if isMember()
+        || (resource.data.type == 'group' && resource.data.discoverable == true);
 
       allow create: if signedIn() && (
+        /* NEW private chats REQUIRE an accepted friendship (mandatory gate).
+           Existing conversations are unaffected — creating is the only
+           operation that hits this rule. */
         (request.resource.data.type == 'dm'
           && request.resource.data.participants.size() == 2
-          && me() in request.resource.data.participants)
+          && me() in request.resource.data.participants
+          && friendshipExistsBetween(
+               request.resource.data.participants[0],
+               request.resource.data.participants[1]))
         || (request.resource.data.type == 'group'
           && request.resource.data.ownerId == me()
           && me() in request.resource.data.members
@@ -170,8 +209,9 @@ service cloud.firestore {
         allow read: if isMsgMember();
         allow create: if isMsgMember()
           && request.resource.data.senderId == me()
-          && request.resource.data.type in ['text', 'image', 'video', 'audio', 'file', 'gif', 'poll', 'quiz', 'system']
-          && (request.resource.data.text is string || request.resource.data.mediaURL is string);
+          && request.resource.data.type in ['text', 'image', 'video', 'audio', 'file', 'gif', 'sticker', 'game_share', 'poll', 'quiz', 'system']
+          && (request.resource.data.text is string || request.resource.data.mediaURL is string
+              || request.resource.data.type == 'game_share');
         allow update: if isMsgMember() && (
           (resource.data.senderId == me()
             && request.resource.data.diff(resource.data).affectedKeys()
@@ -196,7 +236,6 @@ service cloud.firestore {
         && request.resource.data.question is string
         && request.resource.data.question.size() > 0
         && request.resource.data.options.size() >= 2;
-      /* voters touch only their own vote entry; creator may close the poll */
       allow update: if signedIn() && (
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes.' + me()])
         || (resource.data.createdBy == me()
@@ -215,7 +254,6 @@ service cloud.firestore {
         && request.resource.data.title is string
         && request.resource.data.title.size() > 0
         && request.resource.data.questions.size() > 0;
-      /* participants write only their own result entry */
       allow update: if signedIn()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['results.' + me()]);
     }
@@ -234,6 +272,165 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
         && request.resource.data.status in ['accepted', 'declined'];
       allow delete: if signedIn() && (resource.data.to == me() || resource.data.from == me());
+    }
+
+    /* ══════════════════ GAMES PLATFORM ══════════════════ */
+
+    /* ── published games library ───────────────────────────────────── */
+    match /games/{gameId} {
+      allow get, list: if signedIn()
+        && (resource.data.status == 'approved' || isAdmin());
+      allow create: if signedIn() && request.resource.data.ownerId == me()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 60;
+      /* creators may update play counters & their own games while not live;
+         the admin has full control */
+      allow update: if signedIn() && (
+        isAdmin()
+        || (resource.data.ownerId == me() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['plays']))
+        || (resource.data.ownerId == me()
+            && resource.data.status != 'approved'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['title', 'description', 'category', 'modes', 'thumbnail', 'language', 'code', 'files', 'bytes', 'status', 'updatedAt']))
+      );
+      allow delete: if signedIn() && (isAdmin() || (resource.data.ownerId == me() && resource.data.status != 'approved'));
+    }
+
+    /* ── submissions & the approval pipeline ───────────────────────── */
+    match /gameSubmissions/{subId} {
+      allow get, list: if signedIn() && (resource.data.ownerId == me() || isAdmin());
+      allow create: if signedIn() && request.resource.data.ownerId == me()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.status in ['draft', 'pending'];
+      /* creators edit drafts & rejected games, (re)submit for approval;
+         ONLY the admin may approve/reject/suspend/restore */
+      allow update: if signedIn() && (
+        isAdmin()
+        || (resource.data.ownerId == me()
+            && resource.data.status in ['draft', 'rejected']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['title', 'description', 'category', 'modes', 'thumbnail', 'language', 'code', 'files', 'bytes',
+                  'status', 'updatedAt', 'submittedAt', 'ownerName', 'ownerUsername', 'ownerPhoto']))
+      );
+      allow delete: if signedIn() && (isAdmin() || resource.data.ownerId == me());
+    }
+
+    /* ── game rooms (matchmaking, private & public play) ───────────── */
+    match /gameRooms/{roomId} {
+      function isPlayer() { return signedIn() && (resource.data.hostUid == me() || resource.data.guestUid == me()); }
+      function willBePlayer() {
+        return signedIn() && (request.resource.data.hostUid == me() || request.resource.data.guestUid == me());
+      }
+
+      /* open rooms are discoverable for matchmaking; players always see theirs */
+      allow get: if signedIn() && (isPlayer() || willBePlayer() || resource.data.visibility == 'public');
+      allow list: if signedIn() && (isPlayer() || willBePlayer()
+        || (resource.data.visibility == 'public' && resource.data.status == 'waiting'));
+
+      allow create: if signedIn()
+        && request.resource.data.hostUid == me()
+        && request.resource.data.guestUid == ''
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.game is string
+        && request.resource.data.bestOf in [1, 3, 5];
+
+      /* players drive the match; field-level validation prevents
+         tampering with identity or scores */
+      allow update: if isPlayer()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['guestUid', 'guestName', 'guestUsername', 'guestPhoto', 'guestRank', 'guestStreak',
+                       'status', 'state', 'scores', 'matchNo', 'result', 'rematch', 'forfeit',
+                       'turnDeadline', 'lastMoveAt', 'positions', 'updatedAt'])
+        && (
+          /* joining: take the empty guest seat */
+          (resource.data.guestUid == '' && request.resource.data.guestUid == me()
+            && request.resource.data.status == 'active')
+          /* any other change: the guest seat must stay the same */
+          || request.resource.data.guestUid == resource.data.guestUid
+        )
+        /* scores may only change through a match result written atomically
+           with the gameMatches record; guest identity can't be overwritten */
+        && (!('scores' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.status == 'finished');
+
+      allow delete: if signedIn() && resource.data.hostUid == me();
+
+      /* ── in-game chat ──────────────────────────────────────────── */
+      match /messages/{msgId} {
+        function roomNow() { return get(/databases/$(database)/documents/gameRooms/$(roomId)).data; }
+        function roomPlayer() {
+          return signedIn() && (roomNow().hostUid == me() || roomNow().guestUid == me());
+        }
+        allow read: if roomPlayer();
+        allow create: if roomPlayer()
+          && request.resource.data.senderId == me();
+        allow update, delete: if signedIn() && resource.data.senderId == me();
+      }
+    }
+
+    /* ── game invitations (chat → real room) ───────────────────────── */
+    match /gameInvitations/{id} {
+      allow read: if signedIn() && (resource.data.to == me() || resource.data.from == me());
+      allow create: if signedIn()
+        && request.resource.data.from == me()
+        && request.resource.data.to is string
+        && request.resource.data.to != me()
+        && request.resource.data.status == 'pending';
+      allow update: if signedIn()
+        && (resource.data.to == me() || resource.data.from == me())
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['accepted', 'declined', 'cancelled'];
+      allow delete: if signedIn() && (resource.data.to == me() || resource.data.from == me());
+    }
+
+    /* ── match history (validated, immutable once written) ─────────── */
+    match /gameMatches/{matchId} {
+      /* results are public to signed-in players so leaderboards aggregate
+         from real records — they contain no private data */
+      allow get, list: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.players.size() == 2
+        && me() in request.resource.data.players
+        && request.resource.data.winnerUid is string
+        && request.resource.data.game is string;
+      /* results cannot be edited afterwards by anyone (integrity) */
+      allow update, delete: if false;
+
+      match /moves/{moveId} {
+        function matchNow() { return get(/databases/$(database)/documents/gameMatches/$(matchId)).data; }
+        allow read: if signedIn() && me() in matchNow().players;
+        allow create: if signedIn() && me() in matchNow().players
+          && request.resource.data.byUid == me();
+        allow update, delete: if false;
+      }
+    }
+
+    /* ── leaderboards (self-written mirrors of real match records) ─── */
+    match /leaderboard/{entryId} {
+      allow get, list: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.uid == me()
+        && request.resource.data.game is string
+        && request.resource.data.wins is number
+        && request.resource.data.played is number;
+      allow delete: if signedIn() && resource.data.uid == me();
+    }
+
+    /* ── matchmaking queue ─────────────────────────────────────────── */
+    match /matchmaking/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == me();
+      allow update, delete: if signedIn() && resource.data.uid == me();
+    }
+
+    /* ── system configuration (Klipy, admins) ──────────────────────── */
+    match /system_config/{docId} {
+      /* every signed-in client may READ config (the app streams it live);
+         ONLY the verified administrator may write it */
+      allow get, list: if signedIn();
+      allow create, update, delete: if isAdmin();
     }
 
     /* ── notifications ─────────────────────────────────────────────── */

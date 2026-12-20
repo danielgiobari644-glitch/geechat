@@ -1,235 +1,209 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>GeeChat — Connect. Chat. Belong.</title>
-  <meta name="description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
-  <meta name="theme-color" content="#168B50" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#091525" media="(prefers-color-scheme: dark)" />
-  <meta name="mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="GeeChat" />
-  <link rel="manifest" href="manifest.json" />
-  <link rel="icon" type="image/png" href="favicon.png" />
-  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
-  <script>
-    /* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
-    (function () {
-      try {
-        var pref = localStorage.getItem('geechat.theme') || 'auto';
-        var theme = pref;
-        if (pref === 'auto') {
-          var h = new Date().getHours();
-          theme = (h >= 6 && h < 18) ? 'light' : 'dark';
-        }
-        document.documentElement.setAttribute('data-theme', theme);
-        window.__geechatThemePref = pref;
-      } catch (e) { /* default light stays */ }
-    })();
-  </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>GeeChat — Connect. Chat. Belong.</title>
+<meta name="description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
+<meta name="theme-color" content="#168B50" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#091525" media="(prefers-color-scheme: dark)" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="GeeChat" />
+<link rel="manifest" href="manifest.json" />
+<link rel="icon" type="image/png" href="favicon.png" />
+<link rel="apple-touch-icon" href="apple-touch-icon.png" />
+<script>
+/* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
+(function () {
+try {
+var pref = localStorage.getItem('geechat.theme') || 'auto';
+var theme = pref;
+if (pref === 'auto') {
+var h = new Date().getHours();
+theme = (h >= 6 && h < 18) ? 'light' : 'dark';
+}
+document.documentElement.setAttribute('data-theme', theme);
+window.__geechatThemePref = pref;
+} catch (e) { /* default light stays */ }
+})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-
-  <!-- ══════════════════════ WELCOME / AUTHENTICATION ══════════════════════ -->
-  <div id="authScreen" class="auth-screen">
-    <div class="auth-decor" aria-hidden="true">
-      <div class="blob blob-1"></div>
-      <div class="blob blob-2"></div>
-      <div class="blob blob-3"></div>
-      <div class="blob blob-4"></div>
-    </div>
-
-    <div class="auth-split">
-      <!-- Left: hero -->
-      <section class="auth-hero">
-        <header class="auth-brand">
-          <span class="logo-mark" data-logo></span>
-          <span class="wordmark">Gee<span>Chat</span></span>
-        </header>
-
-        <div class="auth-hero-body">
-          <h1 class="auth-headline">Connect.<br />Chat. <em>Belong.</em></h1>
-          <p class="auth-sub">The modern way to message, share and grow together.</p>
-
-          <ul class="auth-features">
-            <li>
-              <span class="feat-ico" data-icon="zap"></span>
-              <div><strong>Real-Time Messaging</strong><small>Chat instantly with friends and groups</small></div>
-            </li>
-            <li>
-              <span class="feat-ico" data-icon="users"></span>
-              <div><strong>Groups &amp; Communities</strong><small>Bring people together</small></div>
-            </li>
-            <li>
-              <span class="feat-ico" data-icon="star"></span>
-              <div><strong>Fun Features</strong><small>Polls, quizzes, GIFs and more</small></div>
-            </li>
-          </ul>
-
-          <div class="auth-visual" aria-hidden="true">
-            <div class="phone-mock">
-              <div class="phone-notch"></div>
-              <div class="phone-screen">
-                <div class="phone-top"><span class="logo-mark sm" data-logo></span><b>GeeChat</b><span class="ph-dots">⋯</span></div>
-                <div class="phone-search">Search chats...</div>
-                <div class="phone-row"><span class="ph-av av-1"></span><div><b>Best Friends</b><small>That's amazing!</small></div><i class="ph-time">6:42 PM<u class="ph-badge">3</u></i></div>
-                <div class="phone-row"><span class="ph-av av-2"></span><div><b>Study Group</b><small>Quiz tomorrow</small></div><i class="ph-time">5:18 PM<u class="ph-badge">1</u></i></div>
-                <div class="phone-row"><span class="ph-av av-3"></span><div><b>David</b><small>See you soon!</small></div><i class="ph-time">4:57 PM</i></div>
-                <div class="phone-row"><span class="ph-av av-4"></span><div><b>GeeChat Community</b><small>Welcome to GeeChat!</small></div><i class="ph-time">1:20 PM</i></div>
-              </div>
-              <span class="fab-mini" data-icon="send"></span>
-            </div>
-            <div class="float-bubble"><span class="fb-dots"><i></i><i></i><i></i></span></div>
-          </div>
-        </div>
-
-        <div class="auth-strip glass">
-          <div><span data-icon="shield-check"></span><small>Secure<br />&amp; Private</small></div>
-          <div><span data-icon="bell"></span><small>Smart<br />Notifications</small></div>
-          <div><span data-icon="upload-cloud"></span><small>Share Files<br />&amp; Media</small></div>
-          <div><span data-icon="smile"></span><small>Express<br />Yourself</small></div>
-        </div>
-      </section>
-
-      <!-- Right: auth card -->
-      <section class="auth-panel-wrap">
-        <button id="authThemeToggle" class="theme-fab glass" type="button" aria-label="Toggle theme" title="Toggle theme">
-          <span data-icon="sun" class="tf-sun"></span>
-          <span data-icon="moon" class="tf-moon"></span>
-          <span class="tf-thumb"></span>
-        </button>
-
-        <div class="auth-card glass">
-          <div class="auth-card-head">
-            <span class="logo-mark lg" data-logo></span>
-            <span class="wordmark big">Gee<span>Chat</span></span>
-          </div>
-
-          <!-- Sign in -->
-          <div id="authLogin" class="auth-mode">
-            <h2 class="auth-welcome">Welcome Back!</h2>
-            <p class="auth-hint">Sign in to continue your journey</p>
-            <form id="loginForm" novalidate>
-              <label class="field">
-                <span class="field-ico" data-icon="mail"></span>
-                <input id="loginEmail" type="email" autocomplete="email" placeholder="Email Address" required />
-              </label>
-              <label class="field">
-                <span class="field-ico" data-icon="lock"></span>
-                <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Password" required minlength="6" />
-                <button type="button" class="eye" data-eye-for="loginPassword" aria-label="Show password"><span data-icon="eye"></span></button>
-              </label>
-              <div class="auth-row">
-                <label class="check"><input type="checkbox" id="rememberMe" checked /><i></i>Remember me</label>
-                <button type="button" class="link" id="toReset">Forgot password?</button>
-              </div>
-              <p class="form-msg" id="loginMsg" hidden></p>
-              <button class="btn btn-primary btn-block" type="submit" id="loginBtn"><span>Sign In</span><span class="btn-ico" data-icon="arrow-right"></span></button>
-            </form>
-            <div class="or-divider"><span>or</span></div>
-            <button class="btn btn-google btn-block" id="googleBtn" type="button">
-              <svg viewBox="0 0 48 48" class="g-logo" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.7-.4-3.9z"/></svg>
-              <span>Continue with Google</span>
-            </button>
-            <p class="auth-switch">Don't have an account? <button type="button" class="link strong" id="toRegister">Register</button></p>
-          </div>
-
-          <!-- Register -->
-          <div id="authRegister" class="auth-mode hidden">
-            <h2 class="auth-welcome">Create Account</h2>
-            <p class="auth-hint">Join GeeChat in a few seconds</p>
-            <form id="registerForm" novalidate>
-              <div class="reg-top">
-                <label class="avatar-pick" title="Choose a profile picture">
-                  <input type="file" id="regPhoto" accept="image/*" hidden />
-                  <span class="avatar-pick-ring"><img id="regPhotoPrev" alt="" hidden /><span data-icon="camera" id="regPhotoIco"></span></span>
-                  <small>Photo<br />(optional)</small>
-                </label>
-                <div class="reg-top-fields">
-                  <label class="field"><span class="field-ico" data-icon="user"></span><input id="regName" type="text" autocomplete="name" placeholder="Display name" required maxlength="40" /></label>
-                  <label class="field"><span class="field-ico" data-icon="at-sign"></span><input id="regUsername" type="text" autocomplete="username" placeholder="Username" required maxlength="20" spellcheck="false" /><span class="uname-state" id="unameState"></span></label>
-                </div>
-              </div>
-              <label class="field"><span class="field-ico" data-icon="mail"></span><input id="regEmail" type="email" autocomplete="email" placeholder="Email Address" required /></label>
-              <div class="grid-2">
-                <label class="field"><span class="field-ico" data-icon="lock"></span><input id="regPassword" type="password" autocomplete="new-password" placeholder="Password" required minlength="6" /></label>
-                <label class="field"><span class="field-ico" data-icon="key-round"></span><input id="regPassword2" type="password" autocomplete="new-password" placeholder="Confirm" required minlength="6" /></label>
-              </div>
-              <label class="field"><span class="field-ico" data-icon="book-open"></span><input id="regBio" type="text" placeholder="Short bio (optional)" maxlength="120" /></label>
-              <p class="form-msg" id="regMsg" hidden></p>
-              <button class="btn btn-primary btn-block" type="submit" id="registerBtn"><span>Create Account</span></button>
-            </form>
-            <p class="auth-switch">Already have an account? <button type="button" class="link strong" id="toLogin">Sign In</button></p>
-          </div>
-
-          <!-- Reset -->
-          <div id="authReset" class="auth-mode hidden">
-            <h2 class="auth-welcome">Reset Password</h2>
-            <p class="auth-hint">We'll email you a secure reset link</p>
-            <form id="resetForm" novalidate>
-              <label class="field"><span class="field-ico" data-icon="mail"></span><input id="resetEmail" type="email" autocomplete="email" placeholder="Email Address" required /></label>
-              <p class="form-msg" id="resetMsg" hidden></p>
-              <button class="btn btn-primary btn-block" type="submit" id="resetBtn"><span>Send Reset Link</span></button>
-            </form>
-            <p class="auth-switch"><button type="button" class="link strong" id="backToLogin">← Back to sign in</button></p>
-          </div>
-        </div>
-
-        <p class="auth-script">Let's chat together <span data-icon="heart"></span></p>
-      </section>
-    </div>
-  </div>
-
-  <!-- ══════════════════════ APPLICATION SHELL ══════════════════════ -->
-  <div id="appShell" class="app-shell hidden">
-    <!-- A. Navigation rail -->
-    <nav class="nav-rail glass" aria-label="Main navigation">
-      <div class="rail-brand">
-        <span class="logo-mark" data-logo></span>
-        <span class="wordmark">Gee<span>Chat</span></span>
-      </div>
-      <div class="rail-nav" id="railNav">
-        <button class="rail-btn" data-view="chats" aria-label="Chats"><span class="rail-ico" data-icon="message-circle"></span><span class="rail-label">Chats</span><span class="rail-badge" id="badgeChats" hidden></span></button>
-        <button class="rail-btn" data-view="friends" aria-label="Friends"><span class="rail-ico" data-icon="users"></span><span class="rail-label">Friends</span><span class="rail-badge" id="badgeFriends" hidden></span></button>
-        <button class="rail-btn" data-view="groups" aria-label="Groups"><span class="rail-ico" data-icon="users-round"></span><span class="rail-label">Groups</span><span class="rail-badge" id="badgeGroups" hidden></span></button>
-        <button class="rail-btn" data-view="discover" aria-label="Discover"><span class="rail-ico" data-icon="compass"></span><span class="rail-label">Discover</span></button>
-        <button class="rail-btn" data-view="notifications" aria-label="Notifications"><span class="rail-ico" data-icon="bell"></span><span class="rail-label">Notifications</span><span class="rail-badge red" id="badgeNotifs" hidden></span></button>
-        <button class="rail-btn" data-view="profile" aria-label="Profile"><span class="rail-ico" data-icon="circle-user"></span><span class="rail-label">Profile</span></button>
-        <button class="rail-btn" data-view="settings" aria-label="Settings"><span class="rail-ico" data-icon="settings"></span><span class="rail-label">Settings</span></button>
-      </div>
-      <div class="rail-foot">
-        <button id="installBtn" class="rail-btn install hidden" title="Install GeeChat"><span class="rail-ico" data-icon="download"></span><span class="rail-label">Install</span></button>
-        <button id="railTheme" class="theme-seg" title="Theme: automatic by time of day" aria-label="Theme setting">
-          <span data-icon="sun" class="ts-ico"></span>
-          <span class="ts-track"><span class="ts-knob"></span></span>
-          <span data-icon="moon" class="ts-ico"></span>
-        </button>
-      </div>
-    </nav>
-
-    <!-- B. Middle panel (list side) -->
-    <main class="mid-panel glass" id="midPanel" aria-label="List panel"></main>
-
-    <!-- C. Workspace (detail side) -->
-    <section class="workspace" id="workspace" aria-label="Workspace"></section>
-  </div>
-
-  <!-- overlays -->
-  <div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
-  <div id="modalRoot"></div>
-  <div id="emojiPicker" class="picker glass hidden" role="dialog" aria-label="Emoji picker"></div>
-  <div id="gifPicker" class="picker glass hidden" role="dialog" aria-label="GIF picker"></div>
-  <div id="attachMenu" class="picker glass hidden" role="dialog" aria-label="Attach"></div>
-  <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Media viewer"></div>
-  <div id="offlineBar" class="offline-bar hidden"><span data-icon="wifi-off"></span><span id="offlineText">You're offline — messages will send when you reconnect.</span></div>
-
-  <script src="lucide.min.js"></script>
-  <script type="module" src="app.js"></script>
+<div id="authScreen" class="auth-screen">
+<div class="auth-decor" aria-hidden="true">
+<div class="blob blob-1"></div>
+<div class="blob blob-2"></div>
+<div class="blob blob-3"></div>
+<div class="blob blob-4"></div>
+</div>
+<div class="auth-split">
+<section class="auth-hero">
+<header class="auth-brand">
+<span class="logo-mark" data-logo></span>
+<span class="wordmark">Gee<span>Chat</span></span>
+</header>
+<div class="auth-hero-body">
+<h1 class="auth-headline">Connect.<br />Chat. <em>Belong.</em></h1>
+<p class="auth-sub">The modern way to message, share and grow together.</p>
+<ul class="auth-features">
+<li>
+<span class="feat-ico" data-icon="zap"></span>
+<div><strong>Real-Time Messaging</strong><small>Chat instantly with friends and groups</small></div>
+</li>
+<li>
+<span class="feat-ico" data-icon="users"></span>
+<div><strong>Groups &amp; Communities</strong><small>Bring people together</small></div>
+</li>
+<li>
+<span class="feat-ico" data-icon="star"></span>
+<div><strong>Fun Features</strong><small>Polls, quizzes, GIFs and more</small></div>
+</li>
+</ul>
+<div class="auth-visual" aria-hidden="true">
+<div class="phone-mock">
+<div class="phone-notch"></div>
+<div class="phone-screen">
+<div class="phone-top"><span class="logo-mark sm" data-logo></span><b>GeeChat</b><span class="ph-dots">⋯</span></div>
+<div class="phone-search">Search chats...</div>
+<div class="phone-row"><span class="ph-av av-1"></span><div><b>Best Friends</b><small>That's amazing!</small></div><i class="ph-time">6:42 PM<u class="ph-badge">3</u></i></div>
+<div class="phone-row"><span class="ph-av av-2"></span><div><b>Study Group</b><small>Quiz tomorrow</small></div><i class="ph-time">5:18 PM<u class="ph-badge">1</u></i></div>
+<div class="phone-row"><span class="ph-av av-3"></span><div><b>David</b><small>See you soon!</small></div><i class="ph-time">4:57 PM</i></div>
+<div class="phone-row"><span class="ph-av av-4"></span><div><b>GeeChat Community</b><small>Welcome to GeeChat!</small></div><i class="ph-time">1:20 PM</i></div>
+</div>
+<span class="fab-mini" data-icon="send"></span>
+</div>
+<div class="float-bubble"><span class="fb-dots"><i></i><i></i><i></i></span></div>
+</div>
+</div>
+<div class="auth-strip glass">
+<div><span data-icon="shield-check"></span><small>Secure<br />&amp; Private</small></div>
+<div><span data-icon="bell"></span><small>Smart<br />Notifications</small></div>
+<div><span data-icon="upload-cloud"></span><small>Share Files<br />&amp; Media</small></div>
+<div><span data-icon="smile"></span><small>Express<br />Yourself</small></div>
+</div>
+</section>
+<section class="auth-panel-wrap">
+<button id="authThemeToggle" class="theme-fab glass" type="button" aria-label="Toggle theme" title="Toggle theme">
+<span data-icon="sun" class="tf-sun"></span>
+<span data-icon="moon" class="tf-moon"></span>
+<span class="tf-thumb"></span>
+</button>
+<div class="auth-card glass">
+<div class="auth-card-head">
+<span class="logo-mark lg" data-logo></span>
+<span class="wordmark big">Gee<span>Chat</span></span>
+</div>
+<div id="authLogin" class="auth-mode">
+<h2 class="auth-welcome">Welcome Back!</h2>
+<p class="auth-hint">Sign in to continue your journey</p>
+<form id="loginForm" novalidate>
+<label class="field">
+<span class="field-ico" data-icon="mail"></span>
+<input id="loginEmail" type="email" autocomplete="email" placeholder="Email Address" required />
+</label>
+<label class="field">
+<span class="field-ico" data-icon="lock"></span>
+<input id="loginPassword" type="password" autocomplete="current-password" placeholder="Password" required minlength="6" />
+<button type="button" class="eye" data-eye-for="loginPassword" aria-label="Show password"><span data-icon="eye"></span></button>
+</label>
+<div class="auth-row">
+<label class="check"><input type="checkbox" id="rememberMe" checked /><i></i>Remember me</label>
+<button type="button" class="link" id="toReset">Forgot password?</button>
+</div>
+<p class="form-msg" id="loginMsg" hidden></p>
+<button class="btn btn-primary btn-block" type="submit" id="loginBtn"><span>Sign In</span><span class="btn-ico" data-icon="arrow-right"></span></button>
+</form>
+<div class="or-divider"><span>or</span></div>
+<button class="btn btn-google btn-block" id="googleBtn" type="button">
+<svg viewBox="0 0 48 48" class="g-logo" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3l5.7-5.7C34.5 6.1 29.5 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.7-.4-3.9z"/></svg>
+<span>Continue with Google</span>
+</button>
+<p class="auth-switch">Don't have an account? <button type="button" class="link strong" id="toRegister">Register</button></p>
+</div>
+<div id="authRegister" class="auth-mode hidden">
+<h2 class="auth-welcome">Create Account</h2>
+<p class="auth-hint">Join GeeChat in a few seconds</p>
+<form id="registerForm" novalidate>
+<div class="reg-top">
+<label class="avatar-pick" title="Choose a profile picture">
+<input type="file" id="regPhoto" accept="image/*" hidden />
+<span class="avatar-pick-ring"><img id="regPhotoPrev" alt="" hidden /><span data-icon="camera" id="regPhotoIco"></span></span>
+<small>Photo<br />(optional)</small>
+</label>
+<div class="reg-top-fields">
+<label class="field"><span class="field-ico" data-icon="user"></span><input id="regName" type="text" autocomplete="name" placeholder="Display name" required maxlength="40" /></label>
+<label class="field"><span class="field-ico" data-icon="at-sign"></span><input id="regUsername" type="text" autocomplete="username" placeholder="Username" required maxlength="20" spellcheck="false" /><span class="uname-state" id="unameState"></span></label>
+</div>
+</div>
+<label class="field"><span class="field-ico" data-icon="mail"></span><input id="regEmail" type="email" autocomplete="email" placeholder="Email Address" required /></label>
+<div class="grid-2">
+<label class="field"><span class="field-ico" data-icon="lock"></span><input id="regPassword" type="password" autocomplete="new-password" placeholder="Password" required minlength="6" /></label>
+<label class="field"><span class="field-ico" data-icon="key-round"></span><input id="regPassword2" type="password" autocomplete="new-password" placeholder="Confirm" required minlength="6" /></label>
+</div>
+<label class="field"><span class="field-ico" data-icon="book-open"></span><input id="regBio" type="text" placeholder="Short bio (optional)" maxlength="120" /></label>
+<p class="form-msg" id="regMsg" hidden></p>
+<button class="btn btn-primary btn-block" type="submit" id="registerBtn"><span>Create Account</span></button>
+</form>
+<p class="auth-switch">Already have an account? <button type="button" class="link strong" id="toLogin">Sign In</button></p>
+</div>
+<div id="authReset" class="auth-mode hidden">
+<h2 class="auth-welcome">Reset Password</h2>
+<p class="auth-hint">We'll email you a secure reset link</p>
+<form id="resetForm" novalidate>
+<label class="field"><span class="field-ico" data-icon="mail"></span><input id="resetEmail" type="email" autocomplete="email" placeholder="Email Address" required /></label>
+<p class="form-msg" id="resetMsg" hidden></p>
+<button class="btn btn-primary btn-block" type="submit" id="resetBtn"><span>Send Reset Link</span></button>
+</form>
+<p class="auth-switch"><button type="button" class="link strong" id="backToLogin">← Back to sign in</button></p>
+</div>
+</div>
+<p class="auth-script">Let's chat together <span data-icon="heart"></span></p>
+</section>
+</div>
+</div>
+<div id="appShell" class="app-shell hidden">
+<nav class="nav-rail glass" aria-label="Main navigation">
+<div class="rail-brand">
+<span class="logo-mark" data-logo></span>
+<span class="wordmark">Gee<span>Chat</span></span>
+</div>
+<div class="rail-nav" id="railNav">
+<button class="rail-btn" data-view="chats" aria-label="Chats"><span class="rail-ico" data-icon="message-circle"></span><span class="rail-label">Chats</span><span class="rail-badge" id="badgeChats" hidden></span></button>
+<button class="rail-btn" data-view="friends" aria-label="Friends"><span class="rail-ico" data-icon="users"></span><span class="rail-label">Friends</span><span class="rail-badge" id="badgeFriends" hidden></span></button>
+<button class="rail-btn" data-view="groups" aria-label="Groups"><span class="rail-ico" data-icon="users-round"></span><span class="rail-label">Groups</span><span class="rail-badge" id="badgeGroups" hidden></span></button>
+<button class="rail-btn" data-view="discover" aria-label="Discover"><span class="rail-ico" data-icon="compass"></span><span class="rail-label">Discover</span></button>
+<button class="rail-btn" data-view="games" aria-label="Games"><span class="rail-ico" data-icon="gamepad-2"></span><span class="rail-label">Games</span><span class="rail-badge red" id="badgeGames" hidden></span></button>
+<button class="rail-btn" data-view="notifications" aria-label="Notifications"><span class="rail-ico" data-icon="bell"></span><span class="rail-label">Notifications</span><span class="rail-badge red" id="badgeNotifs" hidden></span></button>
+<button class="rail-btn" data-view="profile" aria-label="Profile"><span class="rail-ico" data-icon="circle-user"></span><span class="rail-label">Profile</span></button>
+<button class="rail-btn hidden" data-view="admin" id="navAdmin" aria-label="Admin"><span class="rail-ico" data-icon="shield-check"></span><span class="rail-label">Admin</span></button>
+<button class="rail-btn" data-view="settings" aria-label="Settings"><span class="rail-ico" data-icon="settings"></span><span class="rail-label">Settings</span></button>
+</div>
+<div class="rail-foot">
+<button id="installBtn" class="rail-btn install hidden" title="Install GeeChat"><span class="rail-ico" data-icon="download"></span><span class="rail-label">Install</span></button>
+<button id="railTheme" class="theme-seg" title="Theme: automatic by time of day" aria-label="Theme setting">
+<span data-icon="sun" class="ts-ico"></span>
+<span class="ts-track"><span class="ts-knob"></span></span>
+<span data-icon="moon" class="ts-ico"></span>
+</button>
+</div>
+</nav>
+<main class="mid-panel glass" id="midPanel" aria-label="List panel"></main>
+<section class="workspace" id="workspace" aria-label="Workspace"></section>
+</div>
+<div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
+<div id="modalRoot"></div>
+<div id="emojiPicker" class="picker glass hidden" role="dialog" aria-label="Emoji picker"></div>
+<div id="gifPicker" class="picker glass hidden" role="dialog" aria-label="GIF picker"></div>
+<div id="attachMenu" class="picker glass hidden" role="dialog" aria-label="Attach"></div>
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Media viewer"></div>
+<div id="offlineBar" class="offline-bar hidden"><span data-icon="wifi-off"></span><span id="offlineText">You're offline — messages will send when you reconnect.</span></div>
+<script src="lucide.min.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
