@@ -38,7 +38,7 @@ export const firebaseConfig = {
      `firebase functions:shell` or the Console → Cloud Messaging → Web Push certificates.
    Until a value is provided, in-app notifications keep working and
    background push is offered once the key is configured. */
-export const VAPID_PUBLIC_KEY = "";
+export const VAPID_PUBLIC_KEY = "BP6xdESWdAEHrC8QGQQ0uXmLKhURWVEC0UmuZd3hYmOY1Saxh28snyIDQwZyRuBtfnm_fzcRE2i1sgMC3gXZbno";
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
