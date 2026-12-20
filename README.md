@@ -144,8 +144,12 @@ sw.js · firebase-messaging-sw.js · lucide.min.js · icons
 
 | Symptom | Fix |
 | --- | --- |
-| Discover says search is blocked | Redeploy `firestore.rules` + `firestore.indexes.json`; sign out/in once so the token refreshes |
-| GIF picker says "not configured" | Add the key in **Admin → Media service** |
+| Old screens/bugs reappear after an update | The app self-heals: `index.html` carries a build marker and forces one reload when the JS bundle is stale. If you ever see a loop, clear the site data once. |
+| Chat list / notifications / game library empty | Deploy `firestore.indexes.json` for best performance — the app now **auto-falls back** to index-free queries either way, so features work without them. |
+| Discover says search is blocked | Redeploy `firestore.rules`; sign out/in once so the token refreshes |
+| GIF picker says "not configured" | Add the key in **Admin → Media service**, then press **Test connection** |
 | Admin nav hidden | Sign in with the verified admin email (email verification required) |
 | Moves not accepted | Ensure the room is `active`, it's your turn, and the rules were deployed |
+| Room code says "no open room" | Codes are valid while the room is waiting (2-hour window); the host must still be in the room |
 | Push notifications silent | Deploy the Cloud Functions and set the web-push certificate (see `firebase-messaging-sw.js`) |
+| Leaving a game | Back button (top-right) or **Escape** — the hub's back button returns to GeeChat |

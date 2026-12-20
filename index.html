@@ -15,6 +15,13 @@
 <link rel="icon" type="image/png" href="favicon.png" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <script>
+/* Build marker — always served fresh with index.html. app.js compares
+it to its own constant and force-reloads once on mismatch, so a
+stale service-worker cache can never run old JavaScript against a
+new deployment. */
+window.GEECHAT_BUILD = '2.0.1';
+</script>
+<script>
 /* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
 (function () {
 try {

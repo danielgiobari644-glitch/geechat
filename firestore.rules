@@ -137,7 +137,13 @@ service cloud.firestore {
 
     /* ── conversations (DMs & groups) ──────────────────────────────── */
     match /conversations/{convId} {
-      function isMember() { return signedIn() && me() in (resource.data.type == 'group' ? resource.data.members : resource.data.participants); }
+      /* membership = present in EITHER membership array. Keeping the two
+         branches unconditional lets Firestore prove the rule for both the
+         typed queries and their index-free fallbacks. */
+      function isMember() {
+        return signedIn()
+          && (me() in resource.data.participants || me() in resource.data.members);
+      }
       function isAdmin() { return resource.data.type == 'group' && (resource.data.ownerId == me() || me() in resource.data.admins); }
       function affected() { return request.resource.data.diff(resource.data).affectedKeys(); }
 
@@ -323,10 +329,18 @@ service cloud.firestore {
       function willBePlayer() {
         return signedIn() && (request.resource.data.hostUid == me() || request.resource.data.guestUid == me());
       }
+      /* a waiting room is joinable for 2 hours — that window is how room
+         codes and invitations reach the second player */
+      function joinableWaiting() {
+        return resource.data.status == 'waiting'
+          && request.time.toMillis() - resource.data.createdAt.toMillis() < 7200000;
+      }
 
-      /* open rooms are discoverable for matchmaking; players always see theirs */
-      allow get: if signedIn() && (isPlayer() || willBePlayer() || resource.data.visibility == 'public');
-      allow list: if signedIn() && (isPlayer() || willBePlayer()
+      /* players and joinable waiting rooms; a missing room resolves to
+         "not found" instead of a rules error (stale invitation links) */
+      allow get: if signedIn() && (!exists(/databases/$(database)/documents/gameRooms/$(roomId))
+        || isPlayer() || resource.data.visibility == 'public' || joinableWaiting());
+      allow list: if signedIn() && (isPlayer() || joinableWaiting()
         || (resource.data.visibility == 'public' && resource.data.status == 'waiting'));
 
       allow create: if signedIn()
