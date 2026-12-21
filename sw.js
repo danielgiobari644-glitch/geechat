@@ -5,10 +5,11 @@
 
    Strategy
    - navigations: network-first → cached shell fallback (offline banner shows)
-   - static assets: stale-while-revalidate
+   - static assets: network-first → cache fallback (offline only) — never serve
+     a stale module next to fresh ones: mixed bundles break Firestore paths
    - everything else (data APIs, media CDN, fonts): network only  */
 
-const VERSION = 'geechat-v2.0.3-hotfix';
+const VERSION = 'geechat-v2.0.4';
 const SHELL = [
   './',
   './index.html',
@@ -65,14 +66,13 @@ self.addEventListener('fetch', event => {
 
   if (STATIC_RE.test(url.pathname)) {
     event.respondWith(
-      caches.match(req).then(cached => {
-        const fetching = fetch(req).then(res => {
+      fetch(req)
+        .then(res => {
           const copy = res.clone();
           caches.open(VERSION).then(c => c.put(req, copy)).catch(() => { });
           return res;
-        }).catch(() => cached);
-        return cached || fetching;
-      })
+        })
+        .catch(() => caches.match(req))
     );
   }
 });

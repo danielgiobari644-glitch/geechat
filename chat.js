@@ -49,6 +49,7 @@ const composerEl = () => $('#composerInput');
 
 export function setActiveConversation(conv) {
   teardownChat();
+  conv = { ...conv, id: saneConvId(conv) };   // strip any path fragment from the id
   state.activeConv = conv;
   renderChatShell(conv);
   if (conv.type === 'dm') bindPeerListener(conv);
@@ -145,7 +146,23 @@ function renderHead() {
 
 function otherUid(conv) {
   if (conv.peerUid) return conv.peerUid;
-  return (conv.participants || []).find(p => p !== state.user.uid);
+  const peer = (conv.participants || []).find(p => p !== state.user.uid);
+  if (peer) return peer;
+  /* last resort: dm ids are dm_<uidA>_<uidB> — recover the peer from the id
+     itself when the conversation object lost its participants */
+  const m = /^dm_([A-Za-z0-9]+)_([A-Za-z0-9]+)$/.exec(String(conv.id || ''));
+  if (m) return m[1] === state.user.uid ? m[2] : m[1];
+  return null;
+}
+
+/* a conversation id that somehow carries a path fragment ("dm_X/messages/Y…")
+   poisons every send — strip it to the real conversation id before writing */
+function saneConvId(conv) {
+  const id = String(conv?.id ?? '').trim();
+  if (!id.includes('/')) return id;
+  const first = id.split('/')[0];
+  console.warn('conversation id contained a path fragment — recovered:', id, '→', first);
+  return first;
 }
 
 function bindPeerListener(conv) {
@@ -1000,8 +1017,12 @@ export async function flushOutbox() {
   const remaining = [];
   for (const item of ob) {
     try {
-      if (item.convType === 'dm') await sendDmFirstMessage(item.peerUid, item.payload);
-      else await sendMessage(item.convId, item.payload);
+      /* ids that carry a path fragment can never deliver — recover or drop */
+      const convId = item.convId?.includes('/') ? item.convId.split('/')[0] : item.convId;
+      const peerUid = item.peerUid?.includes('/') ? item.peerUid.split('/')[0] : item.peerUid;
+      if (!convId && item.convType !== 'dm') { continue; }
+      if (item.convType === 'dm') await sendDmFirstMessage(peerUid, item.payload);
+      else await sendMessage(convId, item.payload);
     } catch {
       remaining.push(item);
     }

@@ -12,7 +12,7 @@
    no access to GeeChat, its authentication tokens, or Firebase. */
 
 import { state, bus } from './store.js';
-import { saveSubmission, submitForApproval, isAdminNow } from './gamesdb.js';
+import { saveSubmission, submitForApproval, isAdminNow, bumpGamePlays } from './gamesdb.js';
 import { uploadImageFile } from './media.js';
 import { teardownGame } from './gameplay.js';
 import {

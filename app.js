@@ -35,7 +35,7 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '2.0.3';
+const VERSION = '2.0.4';
 
 /* Stale-cache guard: index.html carries GEECHAT_BUILD inline (always
    fresh — navigations are network-first). If the JS bundle was served
@@ -826,7 +826,9 @@ function bindGlobalEvents() {
 
   /* service worker + update toast */
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').then(reg => {
+    /* query-busted registration: the browser must re-fetch the SW script
+       itself instead of trusting its HTTP cache (stale SW = stale modules) */
+    navigator.serviceWorker.register('sw.js?v=' + VERSION).then(reg => {
       reg.addEventListener('updatefound', () => {
         const nw = reg.installing;
         nw?.addEventListener('statechange', () => {

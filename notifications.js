@@ -231,22 +231,45 @@ export async function disablePush() {
 }
 
 /* ── sound ─────────────────────────────────────────────────────────── */
+/* Chrome refuses to start an AudioContext before a user gesture: chimes
+   that fire on page load (e.g. an instant notification) are queued and
+   flushed on the first pointer/key interaction instead of warning. */
 let audioCtx = null;
+let gestured = false;
+let queuedChimes = 0;
+['pointerdown', 'keydown', 'touchstart'].forEach(ev =>
+  window.addEventListener(ev, () => {
+    gestured = true;
+    if (queuedChimes) {
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        audioCtx.resume?.().then(flushChimes).catch(() => { });
+      } catch { queuedChimes = 0; }
+    }
+  }, { passive: true }));
+
+function flushChimes() {
+  while (queuedChimes > 0) { queuedChimes--; ringChime(); }
+}
+function ringChime() {
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(880, t);
+  osc.frequency.setValueAtTime(660, t + .1);
+  gain.gain.setValueAtTime(.0001, t);
+  gain.gain.exponentialRampToValueAtTime(.12, t + .02);
+  gain.gain.exponentialRampToValueAtTime(.0001, t + .3);
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.start(t); osc.stop(t + .32);
+}
 export function playChime(kind = 'message') {
   if (state.settings?.notif && state.settings.notif.sound === false) return;
+  if (!gestured) { queuedChimes = Math.min(queuedChimes + 1, 3); return; }
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') { audioCtx.resume?.(); }
-    const t = audioCtx.currentTime;
-    const osc = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, t);
-    osc.frequency.setValueAtTime(660, t + .1);
-    gain.gain.setValueAtTime(.0001, t);
-    gain.gain.exponentialRampToValueAtTime(.12, t + .02);
-    gain.gain.exponentialRampToValueAtTime(.0001, t + .3);
-    osc.connect(gain); gain.connect(audioCtx.destination);
-    osc.start(t); osc.stop(t + .32);
+    if (audioCtx.state === 'suspended') { audioCtx.resume?.().catch(() => { }); }
+    ringChime();
   } catch { /* autoplay policies */ }
 }
