@@ -89,6 +89,8 @@ The administrator is the **verified** account `danielgiobari644@gmail.com` (auth
 - **Leaderboards** are refreshed from real match records, not hand-edited counters; a player can only ever write their own leaderboard entry.
 - **Community games** run in a sandboxed iframe (`allow-scripts` only) — no access to GeeChat, its auth tokens, or Firebase. Project size is capped (≈800 KB) to fit one Firestore document; keep images tiny or host large assets externally.
 - **Turn timers** use per-turn deadlines with an RTDB clock-offset correction; a stalled opponent forfeits the round automatically.
+- **Open-rooms browser** — the hub lists every public waiting room live (game, host, best-of, code) with one-tap Join, plus join-by-code; private rooms stay discoverable for 2 hours while they wait.
+- **Admin game control** — the admin can edit any game's title, description, category, thumbnail, modes, language, source code and build files in place, and delete any game or submission (published copies included).
 
 ---
 

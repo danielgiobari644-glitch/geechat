@@ -1,1 +1,160 @@
-const ROWS=6,COLS=7,idx=(r,c)=>7*r+c,inBoard=(r,c)=>r>=0&&r<6&&c>=0&&c<7,WINDOWS=[];for(let r=0;r<6;r++)for(let c=0;c<7;c++)for(const[dr,dc]of[[0,1],[1,0],[1,1],[1,-1]]){const w=[];for(let i=0;i<4;i++){const rr=r+dr*i,cc=c+dc*i;if(!inBoard(rr,cc)){w.length=0;break}w.push(idx(rr,cc))}4===w.length&&WINDOWS.push(w)}export const ConnectFour={id:"connect4",name:"Connect 4",ROWS:6,COLS:7,initial:()=>({board:Array(42).fill(""),turn:"R",lastMove:-1,heights:Array(7).fill(0)}),legalMoves:state=>state.heights.reduce((acc,h,c)=>(h<6&&acc.push(c),acc),[]),landingRow:(state,col)=>state.heights[col]<6?state.heights[col]:-1,apply(state,col){const row=this.landingRow(state,col);if(row<0)throw new Error("That column is full.");const next={board:state.board.slice(),turn:"R"===state.turn?"Y":"R",lastMove:idx(row,col),heights:state.heights.slice()};return next.board[idx(row,col)]=state.turn,next.heights[col]=row+1,next},winner(state){for(const[a,b,c,d]of WINDOWS){const v=state.board[a];if(v&&v===state.board[b]&&v===state.board[c]&&v===state.board[d])return{winner:v,line:[a,b,c,d]}}return null},status(state){const w=this.winner(state);return w?{over:!0,result:w.winner,line:w.line,reason:"four-in-a-row"}:0===this.legalMoves(state).length?{over:!0,result:"draw",line:[],reason:"board full"}:{over:!1,result:null,line:[],reason:""}},bestMove(state,difficulty="hard"){const moves=this.legalMoves(state);if(!moves.length)return-1;const order=[3,2,4,1,5,0,6].filter(c=>moves.includes(c)),me=state.turn;if("easy"===difficulty){const win=order.find(c=>this._winsWith(state,c,me));return void 0!==win&&Math.random()<.5?win:order[Math.floor(Math.random()*order.length)]}const depth="medium"===difficulty?3:6;let best=-1/0,bestCol=order[0],alpha=-1/0;for(const c of order){const s=this._negamax(this.apply(state,c),depth-1,-1/0,-alpha,me);if((s>best||s===best&&Math.abs(3-c)<Math.abs(3-bestCol))&&(best=s,bestCol=c),alpha=Math.max(alpha,s),alpha>=1/0)break}return bestCol},_winsWith(state,col,player){const next=this.apply(state,col);return this.winner(next)?.winner===player},_negamax(state,depth,alpha,beta,me){const st=this.status(state);if(st.over)return"draw"===st.result?0:st.result===me?1e5+100*depth:-1e5-100*depth;if(0===depth)return this._evaluate(state,me);const maximizing=state.turn===me;let best=maximizing?-1/0:1/0;for(const c of[3,2,4,1,5,0,6].filter(c=>state.heights[c]<6)){const s=this._negamax(this.apply(state,c),depth-1,alpha,beta,me);if(best=maximizing?Math.max(best,s):Math.min(best,s),maximizing?alpha=Math.max(alpha,s):beta=Math.min(beta,s),alpha>=beta)break}return best},_evaluate(state,me){const opp="R"===me?"Y":"R";let score=0;for(const[a,b,c,d]of WINDOWS){let mine=0,theirs=0;for(const i of[a,b,c,d]){const v=state.board[i];v===me?mine++:v===opp&&theirs++}mine&&theirs||(3===mine?score+=120:2===mine?score+=24:1===mine&&(score+=4),3===theirs?score-=140:2===theirs?score-=26:1===theirs&&(score-=5))}for(let r=0;r<6;r++)state.board[idx(r,3)]===me&&(score+=6),state.board[idx(r,3)]===opp&&(score-=6);return score}};export default ConnectFour;
+/* GeeChat Games — engine-c4.js
+   Connect Four: pure game logic + AI (easy / medium / hard).
+   No DOM, no Firebase — fully unit-testable.
+
+   Board: array of 42 cells, columns 0-6, rows 0-5 (row 0 = bottom).
+   Cell index = row * 7 + col. Discs: 'R' (red, player 1) / 'Y' (yellow).
+   Red always starts. */
+
+const ROWS = 6, COLS = 7;
+const idx = (r, c) => r * COLS + c;
+const inBoard = (r, c) => r >= 0 && r < ROWS && c >= 0 && c < COLS;
+
+/* all 4-length windows on the board, precomputed */
+const WINDOWS = [];
+for (let r = 0; r < ROWS; r++) {
+  for (let c = 0; c < COLS; c++) {
+    for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [1, -1]]) {
+      const w = [];
+      for (let i = 0; i < 4; i++) {
+        const rr = r + dr * i, cc = c + dc * i;
+        if (!inBoard(rr, cc)) { w.length = 0; break; }
+        w.push(idx(rr, cc));
+      }
+      if (w.length === 4) WINDOWS.push(w);
+    }
+  }
+}
+
+export const ConnectFour = {
+  id: 'connect4',
+  name: 'Connect 4',
+
+  ROWS, COLS,
+
+  initial() {
+    return { board: Array(42).fill(''), turn: 'R', lastMove: -1, heights: Array(COLS).fill(0) };
+  },
+
+  legalMoves(state) {
+    return state.heights.reduce((acc, h, c) => {
+      if (h < ROWS) acc.push(c);
+      return acc;
+    }, []);
+  },
+
+  /* column → landing row (or -1 when full) */
+  landingRow(state, col) {
+    return state.heights[col] < ROWS ? state.heights[col] : -1;
+  },
+
+  apply(state, col) {
+    const row = this.landingRow(state, col);
+    if (row < 0) throw new Error('That column is full.');
+    const next = {
+      board: state.board.slice(),
+      turn: state.turn === 'R' ? 'Y' : 'R',
+      lastMove: idx(row, col),
+      heights: state.heights.slice(),
+    };
+    next.board[idx(row, col)] = state.turn;
+    next.heights[col] = row + 1;
+    return next;
+  },
+
+  winner(state) {
+    for (const [a, b, c, d] of WINDOWS) {
+      const v = state.board[a];
+      if (v && v === state.board[b] && v === state.board[c] && v === state.board[d]) {
+        return { winner: v, line: [a, b, c, d] };
+      }
+    }
+    return null;
+  },
+
+  status(state) {
+    const w = this.winner(state);
+    if (w) return { over: true, result: w.winner, line: w.line, reason: 'four-in-a-row' };
+    if (this.legalMoves(state).length === 0) return { over: true, result: 'draw', line: [], reason: 'board full' };
+    return { over: false, result: null, line: [], reason: '' };
+  },
+
+  /* ── AI: negamax + alpha-beta with window heuristics ───────────────── */
+  bestMove(state, difficulty = 'hard') {
+    const moves = this.legalMoves(state);
+    if (!moves.length) return -1;
+    /* prefer the centre early on */
+    const order = [3, 2, 4, 1, 5, 0, 6].filter(c => moves.includes(c));
+    const me = state.turn;
+
+    if (difficulty === 'easy') {
+      /* immediate win 40% of the time, else shallow noise */
+      const win = order.find(c => this._winsWith(state, c, me));
+      if (win !== undefined && Math.random() < 0.5) return win;
+      return order[Math.floor(Math.random() * order.length)];
+    }
+    const depth = difficulty === 'medium' ? 3 : 6;
+    let best = -Infinity, bestCol = order[0];
+    let alpha = -Infinity, beta = Infinity;
+    for (const c of order) {
+      const s = this._negamax(this.apply(state, c), depth - 1, -beta, -alpha, me);
+      if (s > best || (s === best && Math.abs(3 - c) < Math.abs(3 - bestCol))) {
+        best = s; bestCol = c;
+      }
+      alpha = Math.max(alpha, s);
+      if (alpha >= beta) break;
+    }
+    return bestCol;
+  },
+
+  _winsWith(state, col, player) {
+    const next = this.apply(state, col);
+    return this.winner(next)?.winner === player;
+  },
+
+  _negamax(state, depth, alpha, beta, me) {
+    const st = this.status(state);
+    if (st.over) {
+      if (st.result === 'draw') return 0;
+      return st.result === me ? 100000 + depth * 100 : -100000 - depth * 100;
+    }
+    if (depth === 0) return this._evaluate(state, me);
+    const maximizing = state.turn === me;
+    let best = maximizing ? -Infinity : Infinity;
+    for (const c of [3, 2, 4, 1, 5, 0, 6].filter(c => state.heights[c] < ROWS)) {
+      const s = this._negamax(this.apply(state, c), depth - 1, alpha, beta, me);
+      best = maximizing ? Math.max(best, s) : Math.min(best, s);
+      if (maximizing) alpha = Math.max(alpha, s); else beta = Math.min(beta, s);
+      if (alpha >= beta) break;
+    }
+    return best;
+  },
+
+  /* window score: 4-in-row ±∞ handled above; count pairs/triples */
+  _evaluate(state, me) {
+    const opp = me === 'R' ? 'Y' : 'R';
+    let score = 0;
+    for (const [a, b, c, d] of WINDOWS) {
+      let mine = 0, theirs = 0;
+      for (const i of [a, b, c, d]) {
+        const v = state.board[i];
+        if (v === me) mine++; else if (v === opp) theirs++;
+      }
+      if (mine && theirs) continue;
+      if (mine === 3) score += 120;
+      else if (mine === 2) score += 24;
+      else if (mine === 1) score += 4;
+      if (theirs === 3) score -= 140;
+      else if (theirs === 2) score -= 26;
+      else if (theirs === 1) score -= 5;
+    }
+    /* centre column preference */
+    for (let r = 0; r < ROWS; r++) {
+      if (state.board[idx(r, 3)] === me) score += 6;
+      if (state.board[idx(r, 3)] === opp) score -= 6;
+    }
+    return score;
+  },
+};
+
+export default ConnectFour;
