@@ -108,6 +108,26 @@ export async function clearKlipyConfig() {
 /* ═══════════ GAME LIBRARY ═══════════ */
 const byNewest = key => rows => rows.sort((a, b) => (b[key]?.toMillis?.() ?? 0) - (a[key]?.toMillis?.() ?? 0));
 
+/* subscribe to a query; when the primary fails (typically a missing
+   composite index) re-subscribe to the simpler fallback query */
+function watchWithFallback(primary, fallback, cb) {
+  let unsub = null, stopped = false;
+  const stop = () => { stopped = true; unsub?.(); unsub = null; };
+  const start = (q, isFallback) => {
+    if (stopped) return;
+    unsub = onSnapshot(q,
+      snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))),
+      err => {
+        console.warn('query failed, using fallback:', err?.code || err?.message || err);
+        unsub?.(); unsub = null;
+        if (!isFallback && fallback) start(fallback, true);
+        else cb([]);
+      });
+  };
+  start(primary, false);
+  return stop;
+}
+
 export function watchApprovedGames(cb) {
   /* falls back to an auto-index query (status equality only) when the
      composite indexes haven't been deployed — sorted client-side */

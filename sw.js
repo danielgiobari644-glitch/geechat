@@ -8,7 +8,7 @@
    - static assets: stale-while-revalidate
    - everything else (data APIs, media CDN, fonts): network only  */
 
-const VERSION = 'geechat-v2.0.2-admin-rooms';
+const VERSION = 'geechat-v2.0.3-hotfix';
 const SHELL = [
   './',
   './index.html',

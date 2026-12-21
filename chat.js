@@ -20,7 +20,8 @@ import {
 } from './media.js';
 import { openMediaPicker } from './klipy.js';
 import { openGamePanel } from './gameshare.js';
-import { openQuizRunner } from './quizzes.js';
+import { openQuizRunner, createDialog as createQuizDialog } from './quizzes.js';
+import { createDialog as createPollDialog } from './polls.js';
 import {
   $, $$, esc, icon, renderIcons, avatarHTML, fmtTime, fmtBytes, fmtClock,
   listTime, dayLabel, lastSeenLabel, toast, openModal,
@@ -702,8 +703,8 @@ function composerAction(action, btn) {
     case 'image': pickAndStage('image'); break;
     case 'video': pickAndStage('video'); break;
     case 'file': pickAndStage('file'); break;
-    case 'poll': window.polls?.createDialog(conv); break;
-    case 'quiz': window.quizzes?.createDialog(conv); break;
+    case 'poll': createPollDialog(conv); break;
+    case 'quiz': createQuizDialog(conv); break;
     case 'gif': openMediaPicker(btn, picked => {
       deliver(state.activeConv, { type: picked.kind === 'stickers' ? 'sticker' : 'gif', mediaURL: picked.url, text: '' });
     }); break;

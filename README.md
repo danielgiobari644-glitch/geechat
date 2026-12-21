@@ -144,6 +144,8 @@ sw.js · firebase-messaging-sw.js · lucide.min.js · icons
 
 ## 🩺 Troubleshooting
 
+> **Deploy the whole folder every time.** Mixing files from different builds (e.g. new `chat.js` with an old `database.js`) breaks Firestore paths and module APIs — the app version guard forces one clean reload per release, but it can only swap files your hosting actually serves.
+
 | Symptom | Fix |
 | --- | --- |
 | Old screens/bugs reappear after an update | The app self-heals: `index.html` carries a build marker and forces one reload when the JS bundle is stale. If you ever see a loop, clear the site data once. |

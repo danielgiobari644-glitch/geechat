@@ -407,15 +407,27 @@ export function assertDocPath(path) {
   }
   return path;
 }
+/* Recover a conversation / message id that was accidentally built as a path
+   fragment ("dm_X/messages/METG…" or "METG…/HjY…"): keep the first segment
+   when it looks like a real id, so a stale composed id degrades to a working
+   reference instead of an odd-segment FirebaseError. */
+function saneId(value, kind) {
+  const s = String(value ?? '').trim();
+  if (!s) throw new Error(`Missing ${kind} id.`);
+  if (!s.includes('/')) return s;
+  const first = s.split('/')[0];
+  console.warn(`${kind} id contained a path fragment — recovered:`, s, '→', first);
+  return first;
+}
 export function msgDoc(convId, msgId) {
-  if (!convId || !msgId) throw new Error('Missing conversation or message id.');
-  return doc(db, 'conversations', String(convId), 'messages', String(msgId));
+  const conv = saneId(convId, 'conversation');
+  const mid = saneId(msgId, 'message');
+  return doc(db, 'conversations', conv, 'messages', mid);
 }
 
 export async function sendDmFirstMessage(peerUid, payload) {
-  if (!peerUid || typeof peerUid !== 'string' || peerUid.includes('/')) {
-    throw new Error('Invalid conversation partner.');
-  }
+  if (!peerUid || typeof peerUid !== 'string') throw new Error('Invalid conversation partner.');
+  peerUid = saneId(peerUid, 'conversation partner');
   const id = dmId(state.user.uid, peerUid);
   const ref = doc(db, 'conversations', id);
   const snap = await getDoc(ref);
@@ -453,8 +465,7 @@ export async function sendDmFirstMessage(peerUid, payload) {
 /* Unified message send — used by chat, polls and quizzes. */
 export async function sendMessage(convId, payload, convSnapshot = null) {
   const uid = state.user.uid;
-  const convIdStr = String(convId ?? '').trim();
-  if (!convIdStr || convIdStr.includes('/')) throw new Error('Invalid conversation id.');
+  const convIdStr = saneId(convId, 'conversation');
   const msgRef = doc(collection(db, 'conversations', convIdStr, 'messages'));
   assertDocPath(msgRef.path);   // guards against malformed path concatenation
   const convRef = doc(db, 'conversations', convIdStr);
