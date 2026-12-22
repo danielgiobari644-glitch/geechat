@@ -244,23 +244,120 @@ function bindHome(mid) {
   $('[data-install-close]', mid)?.addEventListener('click', () => import('./pwa.js').then(m => m.dismissBanner()));
 }
 
-/* ── the drawer (hamburger) ────────────────────────────────────────── */
-function openDrawer(anchor) {
-  import('./ui.js').then(({ contextMenu }) => {
-    const items = [
-      { icon: 'message-circle', label: 'Chats', onClick: () => bus.emit('nav:go', 'chats') },
-      { icon: 'users', label: 'Friends', onClick: () => bus.emit('nav:go', 'friends') },
-      { icon: 'users-round', label: 'Groups', onClick: () => bus.emit('nav:go', 'groups') },
-      { icon: 'compass', label: 'Discover', onClick: () => bus.emit('nav:go', 'discover') },
-      { icon: 'gamepad-2', label: 'Games', onClick: () => bus.emit('nav:go', 'games') },
-      '-',
-      { icon: 'bell', label: 'Notifications', onClick: () => bus.emit('nav:go', 'notifications') },
-      ...(state.isAdmin ? [{ icon: 'shield-check', label: 'Admin', onClick: () => bus.emit('nav:go', 'admin') }] : []),
-      { icon: 'circle-user', label: 'Profile', onClick: () => bus.emit('nav:go', 'profile') },
-      { icon: 'settings', label: 'Settings', onClick: () => bus.emit('nav:go', 'settings') },
-    ];
-    contextMenu(items, anchor);
+/* ── the drawer (opaque, closeable mobile sidebar with blurred scrim) ─ */
+let drawerKeyHandler = null;
+
+export function closeDrawer() {
+  const el = $('#mobileDrawer');
+  if (!el) return;
+  el.classList.remove('open');
+  el.setAttribute('aria-hidden', 'true');
+  if (drawerKeyHandler) {
+    window.removeEventListener('keydown', drawerKeyHandler);
+    drawerKeyHandler = null;
+  }
+  setTimeout(() => {
+    if (!el.classList.contains('open')) el.classList.add('hidden');
+  }, 260);
+}
+
+function openDrawer() {
+  let el = $('#mobileDrawer');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'mobileDrawer';
+    el.className = 'mobile-drawer hidden';
+    el.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(el);
+  }
+
+  const unreadChats = state.unread?.chats || 0;
+  const unreadNotifs = state.notifs?.filter(n => !n.read).length || 0;
+  const friendReqs = state.friendRequests?.length || 0;
+  const groupInvs = state.groupInvites?.filter(i => i.kind === 'invite').length || 0;
+  const themePref = localStorage.getItem('geechat.theme') || 'auto';
+
+  const navItems = [
+    { view: 'home', icon: 'house', label: 'Home' },
+    { view: 'chats', icon: 'message-circle', label: 'Chats', badge: unreadChats },
+    { view: 'discover', icon: 'compass', label: 'Discover' },
+    { view: 'highlights', icon: 'star', label: 'Highlights' },
+    { view: 'moments', icon: 'play', label: 'Moments' },
+    { view: 'daily', icon: 'trophy', label: 'Daily Question' },
+    { view: 'friends', icon: 'users', label: 'Friends', badge: friendReqs },
+    { view: 'groups', icon: 'users-round', label: 'Groups', badge: groupInvs },
+    { view: 'notifications', icon: 'bell', label: 'Notifications', badge: unreadNotifs, red: true },
+    { view: 'profile', icon: 'circle-user', label: 'Profile' },
+    ...(state.isAdmin ? [{ view: 'admin', icon: 'shield-check', label: 'Admin' }] : []),
+    { view: 'settings', icon: 'settings', label: 'Settings' },
+  ];
+
+  el.innerHTML = `
+    <div class="drawer-backdrop" data-drawer-close></div>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-label="Navigation menu">
+      <div class="drawer-head">
+        <div class="drawer-user">
+          ${avatarHTML({ displayName: state.me?.displayName, photoURL: state.me?.photoURL, username: state.me?.username }, 'sm')}
+          <div class="drawer-user-meta">
+            <b class="ellipsis">${esc(state.me?.displayName || 'GeeChat member')}</b>
+            <small class="ellipsis">@${esc(state.me?.username || '')}</small>
+          </div>
+        </div>
+        <button class="icon-btn drawer-close-btn" data-drawer-close aria-label="Close menu">${icon('x')}</button>
+      </div>
+      <nav class="drawer-nav scroll-y" aria-label="Sidebar links">
+        ${navItems.map(it => `
+          <button class="drawer-item ${state.view === it.view ? 'active' : ''}" data-drawer-go="${it.view}">
+            <span class="drawer-ico">${icon(it.icon)}</span>
+            <span class="drawer-label">${esc(it.label)}</span>
+            ${it.badge ? `<span class="rail-badge ${it.red ? 'red' : ''}">${it.badge > 99 ? '99+' : it.badge}</span>` : ''}
+          </button>`).join('')}
+      </nav>
+      <div class="drawer-foot">
+        <button class="drawer-item" data-drawer-theme>
+          <span class="drawer-ico">${icon(themePref === 'dark' ? 'moon' : themePref === 'light' ? 'sun' : 'monitor')}</span>
+          <span class="drawer-label">Theme: ${esc(themePref)}</span>
+        </button>
+        <button class="drawer-item drawer-signout" data-drawer-signout>
+          <span class="drawer-ico">${icon('log-out')}</span>
+          <span class="drawer-label">Sign out</span>
+        </button>
+      </div>
+    </aside>`;
+
+  renderIcons(el);
+  el.classList.remove('hidden');
+  el.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => el.classList.add('open'));
+
+  $$('[data-drawer-close]', el).forEach(b => b.onclick = closeDrawer);
+  $$('[data-drawer-go]', el).forEach(b => b.onclick = () => {
+    const view = b.dataset.drawerGo;
+    closeDrawer();
+    bus.emit('nav:go', view);
   });
+  $('[data-drawer-theme]', el)?.addEventListener('click', () => {
+    const order = ['auto', 'light', 'dark'];
+    const cur = localStorage.getItem('geechat.theme') || 'auto';
+    const next = order[(order.indexOf(cur) + 1) % 3];
+    bus.emit('theme:set', next);
+    import('./database.js').then(({ saveSettings }) => saveSettings({ theme: next }).catch(() => {}));
+    const lbl = $('[data-drawer-theme] .drawer-label', el);
+    if (lbl) lbl.textContent = `Theme: ${next}`;
+    toast(next === 'auto' ? 'Theme: automatic' : `Theme: ${next}`, 'info', 1500);
+  });
+  $('[data-drawer-signout]', el)?.addEventListener('click', async () => {
+    closeDrawer();
+    const { confirmDialog } = await import('./ui.js');
+    if (await confirmDialog({ title: 'Sign out', message: 'Sign out of GeeChat on this device?', okLabel: 'Sign out' })) {
+      const { auth, signOut } = await import('./firebase.js');
+      await signOut(auth);
+    }
+  });
+
+  if (drawerKeyHandler) window.removeEventListener('keydown', drawerKeyHandler);
+  drawerKeyHandler = e => { if (e.key === 'Escape') closeDrawer(); };
+  window.addEventListener('keydown', drawerKeyHandler);
 }
 
 export function teardown() {

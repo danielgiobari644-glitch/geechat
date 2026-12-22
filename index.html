@@ -19,7 +19,7 @@
 it to its own constant and force-reloads once on mismatch, so a
 stale service-worker cache can never run old JavaScript against a
 new deployment. */
-window.GEECHAT_BUILD = '3.0.0';
+window.GEECHAT_BUILD = '3.1.0';
 </script>
 <script>
 /* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
@@ -186,7 +186,7 @@ window.__geechatThemePref = pref;
 <button class="rail-btn" data-view="friends" aria-label="Friends"><span class="rail-ico" data-icon="users"></span><span class="rail-label">Friends</span><span class="rail-badge" id="badgeFriends" hidden></span></button>
 <button class="rail-btn" data-view="groups" aria-label="Groups"><span class="rail-ico" data-icon="users-round"></span><span class="rail-label">Groups</span><span class="rail-badge" id="badgeGroups" hidden></span></button>
 <button class="rail-btn" data-view="discover" aria-label="Discover"><span class="rail-ico" data-icon="compass"></span><span class="rail-label">Discover</span></button>
-<button class="rail-btn" data-view="games" aria-label="Games"><span class="rail-ico" data-icon="gamepad-2"></span><span class="rail-label">Games</span><span class="rail-badge red" id="badgeGames" hidden></span></button>
+<button class="rail-btn" data-view="highlights" aria-label="Highlights"><span class="rail-ico" data-icon="star"></span><span class="rail-label">Highlights</span></button>
 <button class="rail-btn" data-view="notifications" aria-label="Notifications"><span class="rail-ico" data-icon="bell"></span><span class="rail-label">Notifications</span><span class="rail-badge red" id="badgeNotifs" hidden></span></button>
 <button class="rail-btn" data-view="profile" aria-label="Profile"><span class="rail-ico" data-icon="circle-user"></span><span class="rail-label">Profile</span></button>
 <button class="rail-btn hidden" data-view="admin" id="navAdmin" aria-label="Admin"><span class="rail-ico" data-icon="shield-check"></span><span class="rail-label">Admin</span></button>
@@ -211,6 +211,15 @@ window.__geechatThemePref = pref;
 <div id="attachMenu" class="picker glass hidden" role="dialog" aria-label="Attach"></div>
 <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Media viewer"></div>
 <div id="offlineBar" class="offline-bar hidden"><span data-icon="wifi-off"></span><span id="offlineText">You're offline — messages will send when you reconnect.</span></div>
+<div id="floatingInstallBtn" class="install-fab hidden" aria-hidden="true">
+  <button type="button" class="install-fab-main" data-fab-install aria-label="Install GeeChat app">
+    <span class="install-fab-ico" data-icon="download"></span>
+    <span class="install-fab-text"><strong>Install App</strong><small>Fast &amp; full-screen</small></span>
+  </button>
+  <button type="button" class="install-fab-close" data-fab-dismiss aria-label="Hide install button"><span data-icon="x"></span></button>
+</div>
+<div id="mobileDrawer" class="mobile-drawer hidden" aria-hidden="true"></div>
+<div id="tutorialRoot"></div>
 <script src="lucide.min.js"></script>
 <script type="module" src="app.js"></script>
 </body>

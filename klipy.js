@@ -11,7 +11,7 @@
    Without a configured key the picker explains itself gracefully. */
 
 import { state, bus } from './store.js';
-import { watchKlipyConfig } from './gamesdb.js';
+import { watchKlipyConfig } from './admin-config.js';
 
 let config = null;          // { apiKey, enabled, provider, updatedAt }
 let configReady = false;

@@ -58,7 +58,6 @@ function stripUser(u) {
     bio: u.bio || '', photoURL: u.photoURL || '',
     online: !!u.online, lastSeen: u.lastSeen || null,
     settings: u.settings || {}, createdAt: u.createdAt || null,
-    stats: u.stats || null,   /* public gaming stats snapshot */
   };
 }
 
@@ -175,6 +174,52 @@ export async function blockUser(uid) {
 export async function unblockUser(uid) {
   await deleteDoc(doc(db, 'blocks', `${state.user.uid}_${uid}`));
 }
+
+/* ── follows (real Firestore collection: follows/{follower}_{following}) ── */
+export function watchMyFollows(cb) {
+  if (!state.user) { cb([]); return () => {}; }
+  const q = query(collection(db, 'follows'), where('follower', '==', state.user.uid));
+  return addUnsub(onSnapshot(q,
+    snap => cb(snap.docs.map(d => d.data().following).filter(Boolean)),
+    () => {
+      /* fallback to profile doc array if follows collection is restricted */
+      cb(Array.isArray(state.me?.following) ? state.me.following : []);
+    }));
+}
+export async function followUser(target) {
+  const me = state.user.uid;
+  const targetUid = typeof target === 'string' ? target : target?.uid;
+  if (!targetUid || targetUid === me) return;
+  try {
+    await setDoc(doc(db, 'follows', `${me}_${targetUid}`), {
+      follower: me,
+      following: targetUid,
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    /* fallback to own profile doc so follow always persists under strict rules */
+    await updateDoc(doc(db, 'users', me), { following: arrayUnion(targetUid) });
+  }
+  if (state.following && !state.following.includes(targetUid)) state.following.push(targetUid);
+  if (targetUid !== me) {
+    createNotification({
+      uid: targetUid, type: 'follow', title: 'New follower',
+      body: `${state.me?.displayName || 'Someone'} (@${state.me?.username || ''}) started following you.`,
+      link: 'highlights', fromUid: me, fromName: state.me?.displayName || '', fromPhoto: state.me?.photoURL || '',
+    }).catch(() => {});
+  }
+}
+export async function unfollowUser(targetUid) {
+  const me = state.user.uid;
+  if (!targetUid) return;
+  try {
+    await deleteDoc(doc(db, 'follows', `${me}_${targetUid}`));
+  } catch {
+    await updateDoc(doc(db, 'users', me), { following: arrayRemove(targetUid) });
+  }
+  if (state.following) state.following = state.following.filter(id => id !== targetUid);
+}
+
 export async function reportTarget({ targetId, targetType, reason, details, conversationId = '' }) {
   await addDoc(collection(db, 'reports'), {
     reporterId: state.user.uid, targetType, targetId,
@@ -500,7 +545,6 @@ export async function sendMessage(convId, payload, convSnapshot = null) {
     : payload.type === 'file' ? `📎 ${payload.mediaName || 'File'}`
     : payload.type === 'gif' ? 'GIF'
     : payload.type === 'sticker' ? 'Sticker'
-    : payload.type === 'game_share' ? `🎮 ${payload.gameMeta?.title || 'Game'}${payload.gameMeta?.invite ? ' — game invitation' : ''}`
     : (payload.text || '');
 
   let convData;

@@ -11,7 +11,7 @@ import {
 } from './firebase.js';
 import {
   ensureUserDoc, watchMe, watchSettings, saveSettings, watchBlocks,
-  watchFriends, watchIncomingRequests, watchOutgoingRequests,
+  watchFriends, watchMyFollows, watchIncomingRequests, watchOutgoingRequests,
   watchMyDms, watchMyGroups, watchGroupInvitations, watchNotifications,
   startPresence, stopPresence, isRecentlyActive, getUser, getUserByUsername, openDm,
 } from './database.js';
@@ -26,21 +26,20 @@ import * as adminView from './admin.js';
 import * as homeView from './home.js';
 import * as dailyView from './daily.js';
 import * as momentsView from './moments.js';
-import { initPWA } from './pwa.js';
+import * as highlightsView from './highlights.js';
+import * as tutorial from './tutorial.js';
+import { initPWA, initFloatingInstall } from './pwa.js';
 import { composeDialog } from './compose.js';
 import { playChime } from './notifications.js';
 import { requestToJoinGroup, joinPublicGroup } from './database.js';
 import { initKlipy } from './klipy.js';
-import { watchGameInvitations, syncMyStats, BUILT_IN_GAMES } from './gamesdb.js';
-import { openHub, closeHub } from './games.js';
-import { openRoom, teardownGame } from './gameplay.js';
 import {
   $, $$, esc, icon, renderIcons, paintLogos, avatarHTML, toast, listTime,
   emptyState, skeletonList, openModal, closeModal, contextMenu,
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 
 /* Stale-bundle guard. Two independent freshness probes:
    1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
@@ -150,12 +149,14 @@ onAuthStateChanged(auth, async user => {
     teardownListeners();
     chat.teardownChat();
     teardownAppWatchers();
-    closeHub();
-    teardownGame();
+    tutorial.stop();
+    highlightsView.teardown();
+    homeView.closeDrawer();
     $('#appShell').classList.add('hidden');
     $('#authScreen').classList.remove('hidden');
     paintLogos($('#authScreen'));
     renderIcons($('#authScreen'));
+    initFloatingInstall();
   }
 });
 
@@ -172,7 +173,7 @@ const appUnsubs = [];
 function teardownAppWatchers() {
   appUnsubs.forEach(fn => { try { fn(); } catch { /* */ } });
   appUnsubs.length = 0;
-  state.friends = []; state.groups = []; state.convList = [];
+  state.friends = []; state.following = []; state.groups = []; state.convList = [];
   state.notifs = []; state.friendRequests = []; state.outgoingRequests = [];
   state.groupInvites = []; state.blocked = [];
   usersCache.clear();
@@ -205,6 +206,10 @@ async function startApp() {
     friends.forEach(f => usersCache.set(f.uid, f));
     renderCurrent();
     updateBadges();
+  }));
+  appUnsubs.push(watchMyFollows(list => {
+    state.following = list;
+    if (state.view === 'highlights') highlightsView.render();
   }));
   appUnsubs.push(watchIncomingRequests(reqs => {
     state.friendRequests = reqs;
@@ -246,20 +251,6 @@ async function startApp() {
     groupsView.refreshSelected();
     reconcileConvList();
   }));
-  /* game invitations: live toasts so a friend's challenge is one tap away */
-  appUnsubs.push(watchGameInvitations(invs => {
-    const fresh = invs.filter(i => !(state.gameInvites || []).some(x => x.id === i.id));
-    state.gameInvites = invs;
-    if (fresh.length && booted) {
-      const inv = fresh[0];
-      toast(`${inv.fromName} challenges you to ${BUILT_IN_GAMES.find(g => g.id === inv.game)?.title || inv.game}!`, 'info', 8000, {
-        label: 'Play', onClick: () => {
-          import('./gamesdb.js').then(({ respondGameInvitation }) => respondGameInvitation(inv, true))
-            .then(room => { if (room) openRoom(room.id, inv.game); });
-        },
-      });
-    }
-  }));
   initKlipy();
   adminView.initAdmin();
   initPWA();
@@ -277,8 +268,6 @@ async function startApp() {
       updateBadges();
     }
   }));
-  /* keep the public gaming-stats snapshot fresh (profile cards, rankings) */
-  setTimeout(() => syncMyStats().catch(() => { }), 4000);
   startPresence();
 
   /* show shell */
@@ -289,20 +278,10 @@ async function startApp() {
   renderAll();
   paintLogos(document);
   renderIcons(document);
+  initFloatingInstall();
 
-  /* deep links from shared invitations: #game=<gameId>&room=<roomId> */
-  checkGameDeepLink();
-}
-
-function checkGameDeepLink() {
-  try {
-    const m = location.hash.match(/game=([\w-]+)&room=([\w]+)/);
-    if (!m) return;
-    const [, gameId, roomId] = m;
-    history.replaceState(null, '', location.pathname + location.search);
-    toast('Joining your friend\'s game…', 'info', 2600);
-    openRoom(roomId, gameId);
-  } catch { /* bad links are ignored */ }
+  /* launch interactive walkthrough ONLY for users who haven't seen it */
+  tutorial.maybeStart();
 }
 
 /* ═══════════ CONVERSATION LIST ═══════════ */
@@ -554,18 +533,25 @@ function renderDiscoverWorkspace() {
   const ws = $('#workspace');
   ws.classList.add('deco');
   if (!discoverSel) {
+    ws.classList.remove('open');
     ws.innerHTML = emptyState({
       iconName: 'compass', title: 'Find people and communities',
       text: 'Search a username to find people, or explore public groups you can join.',
     });
+    renderIcons(ws);
     return;
   }
+  ws.classList.add('open');
   const d = discoverSel;
   if (d.kind === 'user') {
     const u = d.data;
     const isFriend = state.friends.some(f => f.uid === u.uid);
     const pendingSent = (state.outgoingRequests || []).some(r => r.to === u.uid);
     ws.innerHTML = `
+      <div class="chat-head disc-head">
+        <button class="icon-btn back-btn" data-disc-back aria-label="Back to Discover">${icon('arrow-left')}</button>
+        <div class="chat-head-info"><div class="chat-head-name ellipsis">${esc(u.displayName)}</div><div class="chat-head-sub">@${esc(u.username)}</div></div>
+      </div>
       <div class="page-wrap scroll-y"><div class="page-narrow">
         <div class="card">
           <div class="profile-hero">
@@ -586,9 +572,12 @@ function renderDiscoverWorkspace() {
           </div>
           ${!isFriend ? `<p class="muted" style="font-size:13.5px;margin:12px 0 0">Send a friend request and wait for it to be accepted before starting a conversation.</p>` : ''}
         </div>
-        ${renderGamingStatsCard(u)}
       </div></div>`;
     renderIcons(ws);
+    $('[data-disc-back]', ws)?.addEventListener('click', () => {
+      discoverSel = null;
+      renderDiscoverWorkspace();
+    });
     $('[data-d-msg]', ws)?.addEventListener('click', async () => {
       try {
         const conv = await openDm(u.uid);
@@ -611,6 +600,10 @@ function renderDiscoverWorkspace() {
   } else {
     const g = d.data;
     ws.innerHTML = `
+      <div class="chat-head disc-head">
+        <button class="icon-btn back-btn" data-disc-back aria-label="Back to Discover">${icon('arrow-left')}</button>
+        <div class="chat-head-info"><div class="chat-head-name ellipsis">${esc(g.name)}</div><div class="chat-head-sub">Public group</div></div>
+      </div>
       <div class="page-wrap scroll-y"><div class="page-narrow">
         <div class="card">
           <div class="profile-hero">
@@ -627,6 +620,10 @@ function renderDiscoverWorkspace() {
         </div>
       </div></div>`;
     renderIcons(ws);
+    $('[data-disc-back]', ws)?.addEventListener('click', () => {
+      discoverSel = null;
+      renderDiscoverWorkspace();
+    });
     $('[data-d-join]', ws).onclick = async () => {
       try {
         if (g.joinApproval) {
@@ -644,23 +641,6 @@ function renderDiscoverWorkspace() {
   }
 }
 
-/* small public gaming-stats card for Discover profiles */
-function renderGamingStatsCard(u) {
-  const s = u.stats;
-  if (!s || !s.played) return '';
-  return `<div class="card">
-    <h3>${icon('gamepad-2')} Gaming</h3>
-    <div class="stat-row">
-      <div class="stat"><b>${s.played}</b><span>Games</span></div>
-      <div class="stat"><b>${s.wins}</b><span>Wins</span></div>
-      <div class="stat"><b>${s.losses}</b><span>Losses</span></div>
-      <div class="stat"><b>${s.winRate}%</b><span>Win rate</span></div>
-      <div class="stat"><b>${s.streak}</b><span>Streak</span></div>
-    </div>
-    ${s.favourite ? `<p class="muted" style="font-size:13px;margin:8px 0 0">Favourite: ${esc(BUILT_IN_GAMES.find(g => g.id === s.favourite)?.title || s.favourite)}</p>` : ''}
-  </div>`;
-}
-
 /* ═══════════ ROUTING ═══════════ */
 function renderMid() {
   switch (state.view) {
@@ -668,6 +648,7 @@ function renderMid() {
     case 'chats': renderChatsMid(); break;
     case 'daily': dailyView.render(); break;
     case 'moments': momentsView.render(); break;
+    case 'highlights': highlightsView.render(); break;
     case 'friends': friendsView.renderMid(); break;
     case 'groups': groupsView.renderMid(); break;
     case 'discover': renderDiscoverMid(); break;
@@ -723,6 +704,7 @@ function renderWorkspace() {
       $('[data-es-action="newmoment"]', ws)?.addEventListener('click', () => import('./moments.js').then(m => m.render && document.querySelector('[data-moment-new]')?.click()));
       break;
     }
+    case 'highlights': break;
     case 'friends': friendsView.renderWorkspace(); break;
     case 'groups': groupsView.renderWorkspace(); break;
     case 'discover': renderDiscoverWorkspace(); break;
@@ -750,20 +732,27 @@ function renderCurrent() {
 function renderAll() { renderMid(); renderWorkspace(); renderIcons(document); updateBadges(); }
 
 function go(view) {
-  if (view === 'games') { closeHub(); openHub(); return; }
   const prev = state.view;
   if (prev !== view) {
     if (prev === 'daily') dailyView.teardown();
     if (prev === 'moments') momentsView.teardown();
     if (prev === 'home') homeView.teardown();
+    if (prev === 'highlights') highlightsView.teardown();
   }
   state.view = view;
   $$('#railNav .rail-btn, .tabbar .rail-btn, .tabbar .tab-center').forEach(b =>
     b.classList.toggle('active', b.dataset.view === view || (view === 'chats' && b.dataset.view === 'home')));
-  if (view !== 'chats') {
+  if (view !== 'chats' && view !== 'discover') {
     $('#workspace').classList.remove('open');
+  }
+  if (view !== 'chats') {
     chat.teardownChat();
     state.activeConv = null;
+  }
+  if (view === 'discover') {
+    renderDiscoverMid();
+    renderDiscoverWorkspace();
+    return;
   }
   renderMid();
   if (view === 'chats') renderWorkspace();
@@ -773,12 +762,13 @@ function go(view) {
   if (view === 'profile') profileView.render();
   if (view === 'settings') settingsView.render();
   if (view === 'admin') adminView.render();
-  if (view === 'discover') renderDiscoverMid();
 }
 bus.on('nav:go', view => go(view));
+bus.on('pwa:banner', () => { if (state.view === 'home') homeView.render(); });
 
-/* deep links from notifications: daily:<qid> · moment:<id> */
+/* deep links from notifications: daily:<qid> · moment:<id> · highlights */
 bus.on('nav:link', link => {
+  if (link === 'highlights') { go('highlights'); return; }
   if (link.startsWith('daily:')) { go('daily'); return; }
   if (link.startsWith('moment:')) {
     go('moments');
@@ -821,7 +811,7 @@ function bindRail() {
     <button class="rail-btn" data-view="daily">
       <span class="rail-ico">${icon('trophy')}</span><span class="rail-label">The Daily<br/>Question</span>
     </button>
-    <button class="rail-btn" data-view="profile">
+    <button class="rail-btn" data-view="highlights">
       <span class="rail-ico">${icon('star')}</span><span class="rail-label">Highlights</span>
     </button>`;
   $('#appShell').appendChild(tabbar);
@@ -959,4 +949,6 @@ async function leaveGroupFlow(group) {
 applyTheme(themePref());
 paintLogos(document);
 renderIcons(document);
+initPWA();
+initFloatingInstall();
 initAuthScreen();

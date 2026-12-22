@@ -55,17 +55,13 @@ function notifIcon(n) {
     case 'group_remove': return { i: 'log-out', cls: '' };
     case 'poll': return { i: 'bar-chart-3', cls: '' };
     case 'quiz': return { i: 'graduation-cap', cls: '' };
-    case 'game_invite': return { i: 'gamepad-2', cls: 'request' };
-    case 'game_approved': return { i: 'badge-check', cls: '' };
-    case 'game_rejected': return { i: 'pencil-off', cls: '' };
-    case 'game_moderation': return { i: 'shield-ban', cls: '' };
-    case 'match_won': return { i: 'trophy', cls: '' };
-    case 'match_lost': return { i: 'shield-x', cls: '' };
     case 'dq_like': return { i: 'heart', cls: '' };
     case 'dq_reply': return { i: 'message-circle', cls: '' };
     case 'dq_featured': return { i: 'award', cls: 'request' };
     case 'moment_reaction': return { i: 'smile', cls: '' };
     case 'moment_reply': return { i: 'message-circle', cls: '' };
+    case 'highlight_like': return { i: 'heart', cls: '' };
+    case 'follow': return { i: 'user-plus', cls: 'request' };
     case 'mention': return { i: 'at-sign', cls: 'request' };
     default: return { i: 'message-circle', cls: '' };
   }
@@ -114,15 +110,7 @@ function navigate(n) {
     window.app?.openConversationById(link.slice(5));
   } else if (link.startsWith('daily:') || link.startsWith('moment:')) {
     bus.emit('nav:link', link);
-  } else if (link.startsWith('game:')) {
-    /* game:<gameId>:<roomId> — join the room live */
-    const [, gameId, roomId] = link.split(':');
-    if (roomId) {
-      import('./gameplay.js').then(({ openRoom }) => openRoom(roomId, gameId));
-    } else {
-      bus.emit('nav:go', 'games');
-    }
-  } else if (['friends', 'groups', 'discover', 'games'].includes(link)) {
+  } else if (['friends', 'groups', 'discover', 'highlights'].includes(link)) {
     bus.emit('nav:go', link);
   } else {
     bus.emit('nav:go', 'chats');

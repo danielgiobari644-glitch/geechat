@@ -480,3 +480,80 @@ export function watchHighlightsOf(uid, cb) {
     rows => cb(rows.filter(h => h.uid === uid && (h.visibility === 'everyone' || (state.friends || []).some(f => f.uid === uid)))));
   return addUnsub(off);
 }
+
+/* Highlights feed: public highlights + own + friends', ranked by best
+   (likes * 3 + item count * 2 + recency boost) — strictly real Firestore data. */
+function highlightScore(h) {
+  const likes = Number(h.likeCount ?? (Array.isArray(h.likes) ? h.likes.length : 0));
+  const items = Array.isArray(h.items) ? h.items.length : 0;
+  const ageDays = h.createdAt?.toMillis ? Math.max(0, (Date.now() - h.createdAt.toMillis()) / DAY_MS) : 30;
+  const recency = Math.max(0, 14 - ageDays) * 0.4;
+  return likes * 3 + items * 2 + recency;
+}
+
+export function watchFeedHighlights(cb) {
+  const merged = new Map();
+  const stops = [];
+  const flush = () => {
+    const friendSet = new Set((state.friends || []).map(f => f.uid));
+    const list = [...merged.values()]
+      .filter(h => h && (h.visibility === 'everyone' || h.uid === state.user?.uid || friendSet.has(h.uid)))
+      .sort((a, b) => {
+        const sd = highlightScore(b) - highlightScore(a);
+        if (Math.abs(sd) > 0.01) return sd;
+        return (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0);
+      });
+    cb(list);
+  };
+  /* everyone / public highlights */
+  const pubQ = query(collection(db, 'highlights'), where('visibility', '==', 'everyone'), limit(60));
+  stops.push(onSnapshot(pubQ, snap => {
+    snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
+    flush();
+  }, () => flush()));
+  /* own highlights */
+  if (state.user?.uid) {
+    const myQ = query(collection(db, 'highlights'), where('uid', '==', state.user.uid), limit(30));
+    stops.push(onSnapshot(myQ, snap => {
+      snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
+      flush();
+    }, () => flush()));
+  }
+  /* friends' highlights (including friends-only) */
+  const friendUids = (state.friends || []).map(f => f.uid).filter(Boolean).slice(0, 10);
+  if (friendUids.length) {
+    const frQ = query(collection(db, 'highlights'), where('uid', 'in', friendUids), limit(40));
+    stops.push(onSnapshot(frQ, snap => {
+      snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
+      flush();
+    }, () => flush()));
+  }
+  return addUnsub(() => stops.forEach(fn => { try { fn(); } catch { /* */ } }));
+}
+
+export async function toggleHighlightLike(h) {
+  const uid = state.user.uid;
+  const ref = doc(db, 'highlights', h.id);
+  let liked = false;
+  await runTransaction(db, async tx => {
+    const s = await tx.get(ref);
+    if (!s.exists()) return;
+    const d = s.data();
+    const likes = Array.isArray(d.likes) ? d.likes : [];
+    if (likes.includes(uid)) {
+      liked = false;
+      tx.update(ref, { likes: likes.filter(x => x !== uid), likeCount: Math.max(0, (d.likeCount || likes.length || 1) - 1) });
+    } else {
+      liked = true;
+      tx.update(ref, { likes: [...likes, uid], likeCount: (d.likeCount || likes.length || 0) + 1 });
+    }
+  });
+  if (liked && h.uid !== uid) {
+    createNotification({
+      uid: h.uid, type: 'highlight_like', title: 'New like on your Highlight',
+      body: `${state.me?.displayName || 'Someone'} liked “${h.title || 'your highlight'}”.`,
+      link: 'highlights', fromUid: uid, fromName: state.me?.displayName || '', fromPhoto: state.me?.photoURL || '',
+    }).catch(() => {});
+  }
+  return liked;
+}

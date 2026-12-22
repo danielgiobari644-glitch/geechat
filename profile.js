@@ -92,14 +92,12 @@ export function render() {
           ${icon('camera')} Change photo<input type="file" id="pfPhoto" accept="image/*" hidden/>
         </label>
       </div>
-      ${gamingCard()}
     </div></div>`;
   renderIcons(ws);
   paintHighlights(ws);
   $('#pfBio', ws).value = me.bio || '';
   $('[data-save-profile]', ws).onclick = saveFromForm;
   $('#pfPhoto', ws).addEventListener('change', onPhotoPicked);
-  $('[data-goto-games]', ws)?.addEventListener('click', () => bus.emit('nav:go', 'games'));
   $('[data-manage-cc]', ws)?.addEventListener('click', () => import('./moments.js').then(m => m.openCloseCircleManager()));
 }
 
@@ -154,32 +152,6 @@ function bindHighlights(root) {
 export function teardownProfile() {
   try { hlUnsub?.(); } catch { /* */ }
   hlUnsub = null;
-}
-
-/* gaming profile: lifetime stats + recent matches (all derived from real
-   match records — never hand-editable) */
-function gamingCard() {
-  const s = state.me?.stats;
-  if (!s || !s.played) {
-    return `<div class="card">
-      <h3>${icon('gamepad-2')} Gaming</h3>
-      <p class="muted" style="font-size:13.5px;margin:0 0 12px">No matches yet — your wins, streaks and win rate will appear here as you play.</p>
-      <button class="btn btn-primary btn-sm" data-goto-games>${icon('gamepad-2')} Open GeeChat Games</button>
-    </div>`;
-  }
-  return `<div class="card">
-    <h3>${icon('gamepad-2')} Gaming</h3>
-    <div class="stat-row">
-      <div class="stat"><b>${s.played}</b><span>Games</span></div>
-      <div class="stat"><b>${s.wins}</b><span>Wins</span></div>
-      <div class="stat"><b>${s.losses}</b><span>Losses</span></div>
-      <div class="stat"><b>${s.winRate}%</b><span>Win rate</span></div>
-      <div class="stat"><b>${s.streak}</b><span>Streak</span></div>
-      <div class="stat"><b>${s.bestStreak}</b><span>Best streak</span></div>
-    </div>
-    ${s.favourite ? `<p class="muted" style="font-size:13px;margin:6px 0 12px">Favourite game: ${esc(s.favourite)}</p>` : ''}
-    <button class="btn btn-primary btn-sm" data-goto-games>${icon('gamepad-2')} Open GeeChat Games</button>
-  </div>`;
 }
 
 function refreshAvatars() {

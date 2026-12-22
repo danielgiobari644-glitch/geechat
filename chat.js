@@ -19,7 +19,6 @@ import {
   imgThumb,
 } from './media.js';
 import { openMediaPicker } from './klipy.js';
-import { openGamePanel } from './gameshare.js';
 import { openQuizRunner, createDialog as createQuizDialog, hydrate as hydrateQuiz } from './quizzes.js';
 import { createDialog as createPollDialog, hydrate as hydratePoll } from './polls.js';
 import {
@@ -349,7 +348,6 @@ function shortPreview(m) {
     : m.type === 'audio' ? '🎤 Voice message' : m.type === 'file' ? `📎 ${m.mediaName || 'File'}`
     : m.type === 'poll' ? '📊 Poll' : m.type === 'quiz' ? '🧠 Quiz'
     : m.type === 'gif' ? 'GIF' : m.type === 'sticker' ? 'Sticker'
-    : m.type === 'game_share' ? `🎮 ${m.gameMeta?.title || 'Game'}${m.gameMeta?.invite ? ' — invitation' : ''}`
     : (m.text || 'Message');
 }
 
@@ -392,8 +390,6 @@ function bubbleContent(m, out) {
       return `<img class="gif-bubble" src="${esc(m.mediaURL)}" alt="GIF" loading="lazy" data-lightbox="${esc(m.mediaURL)}"/>`;
     case 'sticker':
       return `<img class="sticker-bubble" src="${esc(m.mediaURL)}" alt="Sticker" loading="lazy"/>`;
-    case 'game_share':
-      return gameCardHTML(m);
     case 'file':
       return `<a class="file-card" href="${esc(m.mediaURL)}" target="_blank" rel="noopener">
           <span class="file-ico">${icon('file-text')}</span>
@@ -413,25 +409,6 @@ function bubbleContent(m, out) {
     default:
       return linkify(esc(m.text)).replace(/\n/g, '<br/>');
   }
-}
-
-/* Rich game card: thumbnail, title, creator, description and Play Now —
-   a dedicated message type, never plain text. Invitations join a real room. */
-function gameCardHTML(m) {
-  const g = m.gameMeta || {};
-  const inv = g.invite;
-  return `<div class="game-card" data-game-share="${esc(g.id || '')}">
-    <span class="gc-thumb">${g.thumbnail ? `<img src="${esc(g.thumbnail)}" alt="" loading="lazy"/>` : ''}</span>
-    <div class="gc-body">
-      <b class="gc-title">${esc(g.title || 'Game')}</b>
-      <small class="gc-creator">by ${esc(g.creator || 'GeeChat Games')}</small>
-      ${g.description ? `<p class="gc-desc">${esc(g.description)}</p>` : ''}
-      <div class="row-gap" style="gap:8px;margin-top:6px">
-        <button class="btn btn-primary btn-sm" data-game-play="${esc(g.id || '')}">${icon('play')} Play Now</button>
-        ${inv ? `<span class="gc-invite">${icon('swords')} Room ${esc(inv.roomCode || '')}</span>` : ''}
-      </div>
-    </div>
-  </div>`;
 }
 
 function voicePlayerHTML(m) {  const dur = m.mediaDuration || 0;
@@ -525,29 +502,6 @@ function bindMessageEvents(slot) {
 
   $$('[data-poll-card]', slot).forEach(el => hydratePoll(el, el.dataset.pollCard, el.dataset.pollText));
   $$('[data-quiz-card]', slot).forEach(el => hydrateQuiz(el, el.dataset.quizCard, el.dataset.quizFallback));
-
-  /* game cards: Play Now opens the real game (and joins a room if invited) */
-  $$('[data-game-play]', slot).forEach(b => b.onclick = async () => {
-    const id = b.dataset.gamePlay;
-    const row = b.closest('[data-msg]');
-    const msg = messages.find(x => x.id === row?.dataset.msg) || olderMessages.find(x => x.id === row?.dataset.msg) || pendingRows.find(x => x.id === row?.dataset.msg);
-    const meta = msg?.gameMeta || {};
-    if (meta.invite?.roomId) {
-      const { openRoom } = await import('./gameplay.js');
-      openRoom(meta.invite.roomId, meta.id || id);
-      return;
-    }
-    if (meta.builtin || id === 'tictactoe') {
-      const { openGame } = await import('./gameplay.js');
-      openGame(id);
-    } else {
-      const { getGame } = await import('./gamesdb.js');
-      const g = meta.id ? await getGame(meta.id) : null;
-      if (!g) { toast('That game is no longer available', 'info'); return; }
-      const { runCommunityGame } = await import('./creator.js');
-      runCommunityGame(g);
-    }
-  });
 }
 
 function openReactionPicker(anchor, mid) {
@@ -691,7 +645,6 @@ function renderComposer() {
       <button class="quick-btn" data-c="poll"><span data-icon="bar-chart-3"></span><span class="q-label">Poll</span></button>
       <button class="quick-btn" data-c="quiz"><span data-icon="graduation-cap"></span><span class="q-label">Quiz</span></button>
       <button class="quick-btn" data-c="gif"><span class="gif-tag">GIF</span></button>
-      <button class="quick-btn" data-c="games"><span data-icon="gamepad-2"></span><span class="q-label">Games</span></button>
     </div>`;
 
   const input = composerEl();
@@ -725,7 +678,6 @@ function composerAction(action, btn) {
     case 'gif': openMediaPicker(btn, picked => {
       deliver(state.activeConv, { type: picked.kind === 'stickers' ? 'sticker' : 'gif', mediaURL: picked.url, text: '' });
     }); break;
-    case 'games': openGamePanel(btn); break;
     case 'send': submitComposer(); break;
     case 'cancel-rec': stopRecording(true).then(() => { recording = null; renderComposer(); toast('Recording discarded', 'info', 1600); }); break;
   }
@@ -741,7 +693,6 @@ function attachMenu(anchor) {
     { icon: 'bar-chart-3', label: 'Create poll', onClick: () => createPollDialog(state.activeConv) },
     { icon: 'graduation-cap', label: 'Create quiz', onClick: () => createQuizDialog(state.activeConv) },
     { icon: 'gift', label: 'Send a GIF or sticker', onClick: () => composerAction('gif', anchor) },
-    { icon: 'gamepad-2', label: 'Share a game', onClick: () => composerAction('games', anchor) },
   ];
   contextMenu(items, anchor);
 }
@@ -962,7 +913,7 @@ function stagePending(conv, payload) {
 }
 
 export async function deliver(conv, payload, opts = {}) {
-  if (!payload.text?.trim() && !payload.mediaURL && !payload.pollId && !payload.quizId && !payload.gameMeta) return;
+  if (!payload.text?.trim() && !payload.mediaURL && !payload.pollId && !payload.quizId) return;
   try {
     let id;
     if (conv.type === 'dm') id = await sendDmFirstMessage(otherUid(conv), payload);

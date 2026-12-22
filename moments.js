@@ -14,7 +14,7 @@ import {
   momentLive, canSeeMoment, MOMENT_REACTIONS, extractMentions, notifyMentions,
   AUDIENCE_MODES,
 } from './social.js';
-import { uploadToCloud, startRecording, stopRecording, imgThumb } from './media.js';
+import { uploadToCloud, cancelUpload, startRecording, stopRecording, imgThumb } from './media.js';
 import { openDm } from './database.js';
 import { sendMessage, dmId } from './database.js';
 import {
@@ -143,7 +143,7 @@ function paintBody(live, archive) {
           <b style="font-size:14px">${previewLabel(m)}</b>
           <small class="muted">${m.createdAt?.toMillis ? timeAgoShort(m.createdAt.toMillis()) : ''} · ${(m.viewCount || 0)} views</small>
         </div>
-        ${m.items[0]?.thumb ? `<img src="${esc(imgThumb(m.items[0].thumb, 320))}" style="border-radius:12px;max-height:180px;object-fit:cover;width:100%"/>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
+        ${m.items[0]?.thumb ? `<div class="mom-archive-media"><img src="${esc(imgThumb(m.items[0].thumb, 480))}" alt="Moment preview"/></div>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-xs" data-mview="${esc(m.id)}">${icon('eye')} View</button>
           <button class="btn btn-secondary btn-xs" data-mhl="${esc(m.id)}">${icon('star')} Highlight</button>
@@ -200,13 +200,68 @@ function previewLabel(m) {
 
 /* ═══════════════ COMPOSER ═══════════════ */
 let draft = null;   /* { items:[], audience, allowReplies } */
+let activeMomentUploads = []; /* [{ id, name, kind, progress }] */
+let uploadSeq = 0;
 
 function bgGradients() {
   return ['#7C3AED,#A855F7', '#16A34A,#4ADE80', '#0EA5E9,#38BDF8', '#E5484D,#FB7185', '#F59E0B,#FBBF24', '#0F172A,#334155', '#EC4899,#F472B6'];
 }
 
+function syncPublishState(m) {
+  const btn = m?.el ? $('[data-publish]', m.el) : null;
+  if (!btn) return;
+  const busy = activeMomentUploads.length > 0;
+  btn.disabled = busy;
+  btn.innerHTML = busy
+    ? `<span class="spinner" style="width:14px;height:14px;border-width:2px"></span> Uploading…`
+    : `${icon('send')} Publish`;
+  renderIcons(btn);
+}
+
+function renderUploadChipsHTML() {
+  if (!activeMomentUploads.length) return '';
+  return `<div class="mom-upload-list" aria-live="polite">
+    ${activeMomentUploads.map(u => `
+      <div class="uploading-chip" data-up-chip="${esc(u.id)}">
+        <span class="spinner" style="width:15px;height:15px;border-width:2px;color:var(--primary)"></span>
+        <div class="grow" style="min-width:0">
+          <div class="row-split" style="font-size:12.5px;margin-bottom:4px">
+            <b class="ellipsis">Uploading ${esc(u.kind)}: ${esc(u.name)}</b>
+            <span data-up-pct="${esc(u.id)}">${u.progress}%</span>
+          </div>
+          <div class="upload-bar"><i data-up-bar="${esc(u.id)}" style="width:${u.progress}%"></i></div>
+        </div>
+        <button class="up-cancel" data-up-cancel="${esc(u.id)}" title="Cancel upload" aria-label="Cancel upload">${icon('x')}</button>
+      </div>`).join('')}
+  </div>`;
+}
+
+function startMomentUpload(file, kind, m) {
+  const id = `mom-up-${++uploadSeq}`;
+  const entry = { id, name: file.name || kind, kind, progress: 0 };
+  activeMomentUploads.push(entry);
+  paintEditor(m);
+  syncPublishState(m);
+
+  const onProgress = pct => {
+    entry.progress = pct;
+    const pctEl = m?.el ? $(`[data-up-pct="${id}"]`, m.el) : null;
+    const barEl = m?.el ? $(`[data-up-bar="${id}"]`, m.el) : null;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (barEl) barEl.style.width = `${pct}%`;
+  };
+
+  return uploadToCloud(file, kind, { folder: 'geechat/moments', onProgress, signalId: id })
+    .finally(() => {
+      activeMomentUploads = activeMomentUploads.filter(u => u.id !== id);
+      syncPublishState(m);
+      paintEditor(m);
+    });
+}
+
 function openComposer() {
   draft = { items: [], audience: { mode: 'friends', uids: [] }, allowReplies: true };
+  activeMomentUploads = [];
   const m = openModal({
     title: 'New moment',
     wide: true,
@@ -231,6 +286,10 @@ function openComposer() {
       </div>`,
     foot: `<button class="btn btn-secondary btn-sm" data-cancel>Cancel</button>
            <button class="btn btn-primary btn-sm" data-publish>${icon('send')} Publish</button>`,
+    onClose: () => {
+      activeMomentUploads.forEach(u => cancelUpload(u.id));
+      activeMomentUploads = [];
+    },
   });
   renderIcons(m.el);
   m_current = m;
@@ -251,12 +310,13 @@ function pickType(type, m) {
       inp.remove();
       for (const f of files) {
         try {
-          toast('Uploading…', 'info', 1200);
-          const up = await uploadToCloud(f, 'image', { folder: 'geechat/moments' });
+          const up = await startMomentUpload(f, 'image', m);
           draft.items.push({ type: 'image', url: up.secure_url, thumb: up.secure_url, overlays: [], filter: 'none', durationMs: 5000 });
-        } catch (e) { toast(e.message, 'error'); }
+          paintEditor(m);
+        } catch (e) {
+          if (e?.message !== 'Upload cancelled.') toast(e.message, 'error');
+        }
       }
-      paintEditor(m);
     };
     inp.click();
   } else if (type === 'video') {
@@ -266,11 +326,12 @@ function pickType(type, m) {
       const f = inp.files[0]; inp.remove();
       if (!f) return;
       try {
-        toast('Uploading video…', 'info', 3000);
-        const up = await uploadToCloud(f, 'video', { folder: 'geechat/moments' });
+        const up = await startMomentUpload(f, 'video', m);
         draft.items.push({ type: 'video', url: up.secure_url, thumb: '', overlays: [], filter: 'none', mediaDuration: Math.round((up.duration || 10) * 1000) });
         paintEditor(m);
-      } catch (e) { toast(e.message, 'error'); }
+      } catch (e) {
+        if (e?.message !== 'Upload cancelled.') toast(e.message, 'error');
+      }
     };
     inp.click();
   } else if (type === 'text') {
@@ -292,12 +353,14 @@ function pickType(type, m) {
 function paintEditor(m) {
   const ed = $('#momEditor', m.el);
   if (!ed) return;
-  if (!draft.items.length) {
+  const chips = renderUploadChipsHTML();
+  if (!draft.items.length && !activeMomentUploads.length) {
     ed.innerHTML = `<p class="muted" style="font-size:13.5px;margin:14px 0">Pick a moment type above — then add captions, text overlays and choose who can see it.</p>`;
     return;
   }
-  ed.innerHTML = draft.items.map((it, i) => momentItemEditor(it, i)).join('');
+  ed.innerHTML = chips + draft.items.map((it, i) => momentItemEditor(it, i)).join('');
   renderIcons(ed);
+  $$('[data-up-cancel]', ed).forEach(b => b.onclick = () => cancelUpload(b.dataset.upCancel));
   draft.items.forEach((it, i) => bindItemEditor(it, i, m, ed));
 }
 
@@ -391,8 +454,8 @@ async function recordFlow(it, wrap, stop = false) {
     if (stop) {
       const res = await stopRecording();
       if (!res) { toast('Recording too short', 'error'); return; }
-      toast('Uploading voice note…', 'info', 2000);
-      const up = await uploadToCloud(new File([res.blob], `voice.${res.ext}`, { type: res.blob.type }), 'audio', { folder: 'geechat/moments' });
+      const voiceFile = new File([res.blob], `voice.${res.ext}`, { type: res.blob.type });
+      const up = await startMomentUpload(voiceFile, 'audio', m_current);
       it.url = up.secure_url;
       it.durationMs = Math.max(1000, res.ms);
       paintEditor(m_current);
@@ -469,6 +532,7 @@ function pickUids(mode, m) {
 async function publishMoment(m) {
   const btn = $('[data-publish]', m.el);
   if (btn.disabled) return;
+  if (activeMomentUploads.length) { toast('Wait for uploads to finish before publishing', 'info'); return; }
   if (!draft.items.length) { toast('Add a photo, video, GIF, voice note or text first', 'error'); return; }
   const items = draft.items.filter(it => !(it.type === 'text' && !it.text.trim()) && !(it.type === 'audio' && !it.url));
   if (!items.length) { toast('Your moment is empty — add some content', 'error'); return; }
