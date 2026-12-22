@@ -243,7 +243,7 @@ let queuedChimes = 0;
     if (queuedChimes) {
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-        audioCtx.resume?.().then(flushChimes).catch(() => { });
+        audioCtx.resume?.().then(() => { if (audioCtx.state === 'running') flushChimes(); }).catch(() => { });
       } catch { queuedChimes = 0; }
     }
   }, { passive: true }));
@@ -266,16 +266,12 @@ function ringChime() {
 }
 export function playChime(kind = 'message') {
   if (state.settings?.notif && state.settings.notif.sound === false) return;
-  /* never create/resume the context outside the gesture handler — Chrome
-     blocks it and logs an autoplay warning; queue for the next gesture */
-  if (!gestured || !audioCtx) { queuedChimes = Math.min(queuedChimes + 1, 3); return; }
-  try {
-    if (audioCtx.state === 'suspended') {
-      audioCtx.resume?.()
-        .then(() => ringChime())
-        .catch(() => { queuedChimes = Math.min(queuedChimes + 1, 3); });
-      return;
-    }
-    ringChime();
-  } catch { /* autoplay policies */ }
+  /* never create OR resume the context outside the gesture handler —
+     Chrome blocks it and logs an autoplay warning; queue for the next
+     gesture, whose handler owns the create/resume/flush cycle */
+  if (!gestured || !audioCtx || audioCtx.state !== 'running') {
+    queuedChimes = Math.min(queuedChimes + 1, 3);
+    return;
+  }
+  try { ringChime(); } catch { /* autoplay policies */ }
 }

@@ -35,7 +35,7 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '2.0.8';
+const VERSION = '2.0.9';
 
 /* Stale-bundle guard. Two independent freshness probes:
    1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
