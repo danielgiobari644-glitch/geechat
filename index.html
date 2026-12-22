@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>GeeChat — Connect. Chat. Belong.</title>
 <meta name="description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
+<meta property="og:title" content="GeeChat — Connect. Chat. Belong." />
+<meta property="og:description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
+<meta property="og:type" content="website" />
+<meta name="twitter:card" content="summary_large_image" />
 <meta name="theme-color" content="#168B50" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#091525" media="(prefers-color-scheme: dark)" />
 <meta name="mobile-web-app-capable" content="yes" />
@@ -15,14 +19,9 @@
 <link rel="icon" type="image/png" href="favicon.png" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <script>
-/* Build marker — always served fresh with index.html. app.js compares
-it to its own constant and force-reloads once on mismatch, so a
-stale service-worker cache can never run old JavaScript against a
-new deployment. */
 window.GEECHAT_BUILD = '3.1.0';
 </script>
 <script>
-/* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
 (function () {
 try {
 var pref = localStorage.getItem('geechat.theme') || 'auto';
@@ -40,6 +39,8 @@ window.__geechatThemePref = pref;
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="styles.css" />
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7360158894573296"
+     crossorigin="anonymous"></script>
 </head>
 <body>
 <div id="authScreen" class="auth-screen">
@@ -203,6 +204,36 @@ window.__geechatThemePref = pref;
 </nav>
 <main class="mid-panel glass" id="midPanel" aria-label="List panel"></main>
 <section class="workspace" id="workspace" aria-label="Workspace"></section>
+<aside id="adSpace" class="ad-space glass" aria-label="Sponsored">
+  <div class="ad-space-head">
+    <span class="ad-space-label"><span class="ad-dot" aria-hidden="true"></span>Sponsored</span>
+    <button type="button" class="ad-space-toggle" id="adSpaceToggle" aria-label="Minimize sponsored space" aria-expanded="true" title="Toggle sponsored space">
+      <span data-icon="chevron-down"></span>
+    </button>
+  </div>
+  <div class="ad-space-body" id="adSpaceBody">
+    <!-- Geechat -->
+    <ins class="adsbygoogle"
+         style="display:block"
+         data-ad-client="ca-pub-7360158894573296"
+         data-ad-slot="2351942841"
+         data-ad-format="auto"
+         data-full-width-responsive="true"></ins>
+    <script>
+      window.__geechatInitAd = function () {
+        if (window.__geechatAdPushed) return;
+        var ins = document.querySelector('#adSpace ins.adsbygoogle');
+        if (!ins || ins.offsetWidth < 1) return;
+        window.__geechatAdPushed = true;
+        try {
+          (adsbygoogle = window.adsbygoogle || []).push({});
+        } catch (e) {
+          window.__geechatAdPushed = false;
+        }
+      };
+    </script>
+  </div>
+</aside>
 </div>
 <div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
 <div id="modalRoot"></div>

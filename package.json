@@ -1,0 +1,12 @@
+{
+  "name": "geechat",
+  "private": true,
+  "version": "3.1.0",
+  "scripts": {
+    "dev": "python3 -m http.server 3000 --bind 0.0.0.0",
+    "build": "python3 -c \"import os, shutil; shutil.rmtree('dist', ignore_errors=True); os.makedirs('dist', exist_ok=True); [shutil.copy2(f, os.path.join('dist', f)) for f in os.listdir('.') if os.path.isfile(f) and f.endswith(('.html', '.css', '.js', '.json', '.png', '.zip')) and f not in ('package.json', 'metadata.json')]; print('Static build complete')\"",
+    "preview": "python3 -m http.server 3000 --bind 0.0.0.0 --directory dist",
+    "clean": "rm -rf dist",
+    "lint": "python3 -c \"import os, json; [json.load(open(f, encoding='utf-8')) for f in os.listdir('.') if f.endswith('.json')]; print('Static check OK')\""
+  }
+}

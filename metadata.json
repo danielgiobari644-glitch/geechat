@@ -1,0 +1,6 @@
+{
+  "name": "GeeChat",
+  "description": "GeeChat — a modern, real-time messaging platform. Connect. Chat. Belong.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

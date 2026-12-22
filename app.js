@@ -279,9 +279,38 @@ async function startApp() {
   paintLogos(document);
   renderIcons(document);
   initFloatingInstall();
+  initAdSpace();
 
   /* launch interactive walkthrough ONLY for users who haven't seen it */
   tutorial.maybeStart();
+}
+
+let adSpaceBound = false;
+function initAdSpace() {
+  const space = $('#adSpace');
+  if (!space) return;
+  if (!adSpaceBound) {
+    adSpaceBound = true;
+    const toggle = $('#adSpaceToggle');
+    const saved = (() => { try { return localStorage.getItem('geechat.adCollapsed') === '1'; } catch { return false; } })();
+    const applyCollapsed = on => {
+      space.classList.toggle('collapsed', on);
+      document.body.classList.toggle('ad-collapsed', on);
+      toggle?.setAttribute('aria-expanded', on ? 'false' : 'true');
+      toggle?.setAttribute('aria-label', on ? 'Show sponsored space' : 'Minimize sponsored space');
+      if (!on) requestAnimationFrame(() => window.__geechatInitAd?.());
+    };
+    applyCollapsed(saved);
+    toggle?.addEventListener('click', () => {
+      const next = !space.classList.contains('collapsed');
+      try { localStorage.setItem('geechat.adCollapsed', next ? '1' : '0'); } catch { /* */ }
+      applyCollapsed(next);
+    });
+    window.addEventListener('resize', () => {
+      if (!space.classList.contains('collapsed')) window.__geechatInitAd?.();
+    }, { passive: true });
+  }
+  requestAnimationFrame(() => window.__geechatInitAd?.());
 }
 
 /* ═══════════ CONVERSATION LIST ═══════════ */
