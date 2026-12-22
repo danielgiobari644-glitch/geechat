@@ -5,10 +5,6 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>GeeChat — Connect. Chat. Belong.</title>
 <meta name="description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
-<meta property="og:title" content="GeeChat — Connect. Chat. Belong." />
-<meta property="og:description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
-<meta property="og:type" content="website" />
-<meta name="twitter:card" content="summary_large_image" />
 <meta name="theme-color" content="#168B50" media="(prefers-color-scheme: light)" />
 <meta name="theme-color" content="#091525" media="(prefers-color-scheme: dark)" />
 <meta name="mobile-web-app-capable" content="yes" />
@@ -19,9 +15,14 @@
 <link rel="icon" type="image/png" href="favicon.png" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <script>
-window.GEECHAT_BUILD = '3.1.1';
+/* Build marker — always served fresh with index.html. app.js compares
+it to its own constant and force-reloads once on mismatch, so a
+stale service-worker cache can never run old JavaScript against a
+new deployment. */
+window.GEECHAT_BUILD = '3.2.0';
 </script>
 <script>
+/* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
 (function () {
 try {
 var pref = localStorage.getItem('geechat.theme') || 'auto';
@@ -38,9 +39,9 @@ window.__geechatThemePref = pref;
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet" />
-<link rel="stylesheet" href="styles.css" />
 <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7360158894573296"
      crossorigin="anonymous"></script>
+<link rel="stylesheet" href="styles.css" />
 </head>
 <body>
 <div id="authScreen" class="auth-screen">
@@ -194,7 +195,6 @@ window.__geechatThemePref = pref;
 <button class="rail-btn" data-view="settings" aria-label="Settings"><span class="rail-ico" data-icon="settings"></span><span class="rail-label">Settings</span></button>
 </div>
 <div class="rail-foot">
-<button id="installBtn" class="rail-btn install hidden" title="Install GeeChat"><span class="rail-ico" data-icon="download"></span><span class="rail-label">Install</span></button>
 <button id="railTheme" class="theme-seg" title="Theme: automatic by time of day" aria-label="Theme setting">
 <span data-icon="sun" class="ts-ico"></span>
 <span class="ts-track"><span class="ts-knob"></span></span>
@@ -202,55 +202,38 @@ window.__geechatThemePref = pref;
 </button>
 </div>
 </nav>
-<main class="mid-panel glass" id="midPanel" aria-label="List panel"></main>
+<div class="mid-col" id="midCol">
+  <main class="mid-panel glass" id="midPanel" aria-label="List panel"></main>
+  <aside class="ad-dock" id="adDock" aria-hidden="true" aria-label="Sponsored">
+    <div class="ad-dock-head">
+      <span class="ad-tag"><span data-icon="megaphone"></span><span>Sponsored</span></span>
+      <span class="ad-note">Ads keep GeeChat free</span>
+    </div>
+    <div class="ad-body">
+      <ins class="adsbygoogle"
+           style="display:block"
+           data-ad-client="ca-pub-7360158894573296"
+           data-ad-slot="2351942841"
+           data-ad-format="auto"
+           data-full-width-responsive="true"></ins>
+    </div>
+  </aside>
+</div>
 <section class="workspace" id="workspace" aria-label="Workspace"></section>
-<aside id="adSpace" class="ad-space glass" aria-label="Sponsored">
-  <div class="ad-space-head">
-    <span class="ad-space-label"><span class="ad-dot" aria-hidden="true"></span>Sponsored</span>
-    <button type="button" class="ad-space-toggle" id="adSpaceToggle" aria-label="Minimize sponsored space" aria-expanded="true" title="Toggle sponsored space">
-      <span data-icon="chevron-down"></span>
-    </button>
-  </div>
-  <div class="ad-space-body" id="adSpaceBody">
-    <!-- Geechat -->
-    <ins class="adsbygoogle"
-         style="display:block"
-         data-ad-client="ca-pub-7360158894573296"
-         data-ad-slot="2351942841"
-         data-ad-format="auto"
-         data-full-width-responsive="true"></ins>
-    <script>
-      window.__geechatInitAd = function () {
-        if (window.__geechatAdPushed) return;
-        var ins = document.querySelector('#adSpace ins.adsbygoogle');
-        if (!ins || ins.offsetWidth < 1) return;
-        window.__geechatAdPushed = true;
-        try {
-          (adsbygoogle = window.adsbygoogle || []).push({});
-        } catch (e) {
-          window.__geechatAdPushed = false;
-        }
-      };
-    </script>
-  </div>
-</aside>
 </div>
 <div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
+<button id="installFab" class="install-fab hidden" type="button" aria-label="Install GeeChat">
+  <span class="ifab-pulse" aria-hidden="true"></span>
+  <span class="ifab-ico" data-icon="download"></span>
+  <span class="ifab-label">Install App</span>
+  <span class="ifab-close" role="button" aria-label="Dismiss install button" data-ifab-close><span data-icon="x"></span></span>
+</button>
 <div id="modalRoot"></div>
 <div id="emojiPicker" class="picker glass hidden" role="dialog" aria-label="Emoji picker"></div>
 <div id="gifPicker" class="picker glass hidden" role="dialog" aria-label="GIF picker"></div>
 <div id="attachMenu" class="picker glass hidden" role="dialog" aria-label="Attach"></div>
 <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Media viewer"></div>
 <div id="offlineBar" class="offline-bar hidden"><span data-icon="wifi-off"></span><span id="offlineText">You're offline — messages will send when you reconnect.</span></div>
-<div id="floatingInstallBtn" class="install-fab hidden" aria-hidden="true">
-  <button type="button" class="install-fab-main" data-fab-install aria-label="Install GeeChat app">
-    <span class="install-fab-ico" data-icon="download"></span>
-    <span class="install-fab-text"><strong>Install App</strong><small>Fast &amp; full-screen</small></span>
-  </button>
-  <button type="button" class="install-fab-close" data-fab-dismiss aria-label="Hide install button"><span data-icon="x"></span></button>
-</div>
-<div id="mobileDrawer" class="mobile-drawer hidden" aria-hidden="true"></div>
-<div id="tutorialRoot"></div>
 <script src="lucide.min.js"></script>
 <script type="module" src="app.js"></script>
 </body>

@@ -11,11 +11,22 @@
    Without a configured key the picker explains itself gracefully. */
 
 import { state, bus } from './store.js';
-import { watchKlipyConfig } from './admin-config.js';
+import { db, doc, onSnapshot } from './firebase.js';
 
 let config = null;          // { apiKey, enabled, provider, updatedAt }
 let configReady = false;
 let readyWaiters = [];
+
+/* the credential lives in Firestore at `system_config/klipy` and streams
+   to every client in real time — never stored in source files */
+let klipyUnsub = null;
+function watchKlipyConfig(cb) {
+  klipyUnsub?.();
+  klipyUnsub = onSnapshot(doc(db, 'system_config', 'klipy'),
+    s => cb(s.exists() ? { id: s.id, ...s.data() } : null),
+    () => cb(null));
+  return klipyUnsub;
+}
 
 export function initKlipy() {
   watchKlipyConfig(doc => {

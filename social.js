@@ -456,8 +456,6 @@ export async function createHighlight({ title, coverUrl = '', items = [], visibi
     username: state.me.username,
     title: title.trim().slice(0, 40),
     coverUrl, items, visibility,
-    likes: [],
-    likeCount: 0,
     createdAt: serverTimestamp(),
   })).id;
 }
@@ -472,10 +470,7 @@ export async function deleteHighlight(id) {
 
 export function watchMyHighlights(cb) {
   const q = query(collection(db, 'highlights'), where('uid', '==', state.user.uid), limit(50));
-  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), err => {
-    console.warn('[highlights] my highlights query failed:', err?.message || err);
-    cb([]);
-  }));
+  return addUnsub(onSnapshot(q, snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), () => cb([])));
 }
 
 export function watchHighlightsOf(uid, cb) {
@@ -486,124 +481,55 @@ export function watchHighlightsOf(uid, cb) {
   return addUnsub(off);
 }
 
-/* Highlights feed: public highlights + own + friends', ranked by best
-   (likes * 3 + item count * 2 + recency boost) — strictly real Firestore data. */
-function highlightScore(h) {
-  const likes = Number(h.likeCount ?? (Array.isArray(h.likes) ? h.likes.length : 0));
-  const items = Array.isArray(h.items) ? h.items.length : 0;
-  const ageDays = h.createdAt?.toMillis ? Math.max(0, (Date.now() - h.createdAt.toMillis()) / DAY_MS) : 30;
-  const recency = Math.max(0, 14 - ageDays) * 0.4;
-  return likes * 3 + items * 2 + recency;
+/* ═══════════════ HIGHLIGHTS FEED (public + my circle) ═══════════════ */
+
+/* public highlights — the community feed. Uses the same resilient
+   primary/fallback pattern as the rest of the app; if the security rules
+   restrict cross-user reads the stream simply stays empty and the feed
+   falls back to my circle's highlights (real data only, never invented). */
+export function watchPublicHighlights(cb) {
+  const primary = query(collection(db, 'highlights'), where('visibility', '==', 'everyone'), orderBy('createdAt', 'desc'), limit(60));
+  const fallback = query(collection(db, 'highlights'), where('visibility', '==', 'everyone'), limit(60));
+  const sort = rows => rows.sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+  return addUnsub(watchWithFallback(primary, fallback, rows => cb(sort(rows))));
 }
 
-export function watchFeedHighlights(cb) {
+/* highlights from my circle (me + friends, chunked `in` queries — the
+   same approach the Moments strip uses) */
+export function watchCircleHighlights(cb) {
+  const uids = [state.user.uid, ...(state.friends || []).map(f => f.uid)].slice(0, 10);
+  const chunks = [];
+  for (let i = 0; i < uids.length; i += 10) chunks.push(uids.slice(i, i + 10));
   const merged = new Map();
-  const stops = [];
-  const settled = new Set();
-  const expected = new Set();
-  let lastError = null;
-  let sawSuccess = false;
-  let stopped = false;
-
-  const emit = () => {
-    if (stopped) return;
-    const friendSet = new Set((state.friends || []).map(f => f.uid));
-    const meUid = state.user?.uid;
-    const list = [...merged.values()]
-      .filter(h => h && (h.visibility === 'everyone' || h.uid === meUid || friendSet.has(h.uid)))
-      .sort((a, b) => {
-        const sd = highlightScore(b) - highlightScore(a);
-        if (Math.abs(sd) > 0.01) return sd;
-        return (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0);
-      });
-    const loading = expected.size > 0 && settled.size < expected.size && !sawSuccess;
-    const error = !list.length && !sawSuccess && lastError ? lastError : null;
-    cb(list, { loading, error });
+  let pending = chunks.length;
+  const flush = () => {
+    const rows = [...merged.values()].sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+    cb(rows);
   };
-
-  const markDone = (key, err = null) => {
-    settled.add(key);
-    if (err) lastError = err;
-    else sawSuccess = true;
-    emit();
-  };
-
-  const attachSource = (key, q, onFallback = null) => {
-    expected.add(key);
-    const stop = onSnapshot(q, snap => {
+  const unsubs = chunks.map(chunk => onSnapshot(
+    query(collection(db, 'highlights'), where('uid', 'in', chunk), limit(60)),
+    snap => {
       snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
-      markDone(key);
-    }, err => {
-      console.warn(`[highlights:${key}] query failed:`, err?.message || err);
-      if (onFallback) {
-        onFallback(err);
-      } else {
-        markDone(key, err);
-      }
-    });
-    stops.push(stop);
-  };
+      pending--; flush();
+    },
+    () => { pending--; flush(); }
+  ));
+  return addUnsub(() => unsubs.forEach(u => { try { u(); } catch { /* */ } }));
+}
 
-  /* everyone / public highlights (with unfiltered single-collection fallback) */
-  const pubQ = query(collection(db, 'highlights'), where('visibility', '==', 'everyone'), limit(60));
-  attachSource('pub', pubQ, () => {
-    const fbQ = query(collection(db, 'highlights'), limit(60));
-    const stopFb = onSnapshot(fbQ, snap => {
-      snap.docs.forEach(d => merged.set(d.id, { id: d.id, ...d.data() }));
-      markDone('pub');
-    }, fbErr => {
-      console.warn('[highlights:pub-fallback] query failed:', fbErr?.message || fbErr);
-      markDone('pub', fbErr);
-    });
-    stops.push(stopFb);
-  });
-
-  /* own highlights */
-  if (state.user?.uid) {
-    const myQ = query(collection(db, 'highlights'), where('uid', '==', state.user.uid), limit(30));
-    attachSource('mine', myQ);
-  }
-
-  /* friends' highlights (including friends-only), chunked in groups of 10 */
-  const friendUids = [...new Set((state.friends || []).map(f => f.uid).filter(Boolean))];
-  for (let i = 0; i < friendUids.length; i += 10) {
-    const chunk = friendUids.slice(i, i + 10);
-    const frQ = query(collection(db, 'highlights'), where('uid', 'in', chunk), limit(40));
-    attachSource(`fr_${i}`, frQ);
-  }
-
-  /* fire initial loading state cleanly */
-  emit();
-
-  return addUnsub(() => {
-    stopped = true;
-    stops.forEach(fn => { try { fn(); } catch { /* */ } });
+/* ═══════════════ FOLLOW ═══════════════
+   A real follow: the uid is stored on MY profile doc (the security rules
+   let me edit my own document) and the person is notified immediately. */
+export async function followUser(u) {
+  if (!u?.uid || u.uid === state.user.uid) throw new Error('You cannot follow yourself.');
+  await updateDoc(doc(db, 'users', state.user.uid), { following: arrayUnion(u.uid) });
+  await createNotification({
+    uid: u.uid, type: 'follow', title: 'New follower',
+    body: `${state.me.displayName} (@${state.me.username}) started following you.`,
+    link: 'highlights', fromUid: state.user.uid, fromName: state.me.displayName, fromPhoto: state.me.photoURL || '',
   });
 }
 
-export async function toggleHighlightLike(h) {
-  const uid = state.user.uid;
-  const ref = doc(db, 'highlights', h.id);
-  let liked = false;
-  await runTransaction(db, async tx => {
-    const s = await tx.get(ref);
-    if (!s.exists()) return;
-    const d = s.data();
-    const likes = Array.isArray(d.likes) ? d.likes : [];
-    if (likes.includes(uid)) {
-      liked = false;
-      tx.update(ref, { likes: likes.filter(x => x !== uid), likeCount: Math.max(0, (d.likeCount || likes.length || 1) - 1) });
-    } else {
-      liked = true;
-      tx.update(ref, { likes: [...likes, uid], likeCount: (d.likeCount || likes.length || 0) + 1 });
-    }
-  });
-  if (liked && h.uid !== uid) {
-    createNotification({
-      uid: h.uid, type: 'highlight_like', title: 'New like on your Highlight',
-      body: `${state.me?.displayName || 'Someone'} liked “${h.title || 'your highlight'}”.`,
-      link: 'highlights', fromUid: uid, fromName: state.me?.displayName || '', fromPhoto: state.me?.photoURL || '',
-    }).catch(() => {});
-  }
-  return liked;
+export async function unfollowUser(uid) {
+  await updateDoc(doc(db, 'users', state.user.uid), { following: arrayRemove(uid) });
 }
