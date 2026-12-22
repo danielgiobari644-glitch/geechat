@@ -35,23 +35,54 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '2.0.6';
+const VERSION = '2.0.7';
 
-/* Stale-cache guard: index.html carries GEECHAT_BUILD inline (always
-   fresh — navigations are network-first). If the JS bundle was served
-   from an old service-worker cache and disagrees with the marker,
-   force ONE reload so the new bundle takes over. */
-try {
-  if (String(window.GEECHAT_BUILD || '') !== VERSION
-    && !sessionStorage.getItem('geechat.staleReload')) {
-    sessionStorage.setItem('geechat.staleReload', String(Date.now()));
+/* Stale-bundle guard. Two independent freshness probes:
+   1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
+   2. version.json  — fetched with cache: 'no-store', catches hosts that
+      cache index.html itself
+   On a mismatch: purge caches + unregister old workers + reload, up to
+   4 attempts (bounded — no infinite loops), then ask for a hard refresh. */
+(function () {
+  const GUARD_KEY = 'geechat.reloadCount';
+  let cleaning = false;
+  async function cleanAndReload() {
+    if (cleaning) return;
+    cleaning = true;
+    try {
+      if (window.caches) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map(k => caches.delete(k)));
+      }
+      const regs = (await navigator.serviceWorker?.getRegistrations?.()) || [];
+      await Promise.all(regs.map(r => r.unregister()));
+    } catch { /* best effort — reload regardless */ }
     location.reload();
-    throw new Error('reloading');   // stop executing the stale bundle
   }
-  sessionStorage.removeItem('geechat.staleReload');
-} catch (e) {
-  if (!/reloading/.test(e.message || '')) console.warn('version check skipped', e);
-}
+  function staleCheck(source, deployed) {
+    const count = Number(sessionStorage.getItem(GUARD_KEY) || 0);
+    if (count >= 4) {
+      console.error(`[GeeChat] build mismatch persists (running ${VERSION}, ${source} says ${deployed}) — do a hard refresh: Ctrl+Shift+R`);
+      return;
+    }
+    console.warn(`[GeeChat] ${source} reports build ${deployed}, running ${VERSION} — reloading (attempt ${count + 1}/4)`);
+    sessionStorage.setItem(GUARD_KEY, String(count + 1));
+    cleanAndReload();
+  }
+  const marker = String(window.GEECHAT_BUILD || '');
+  if (marker && marker !== VERSION) { staleCheck('index.html', marker); return; }
+  /* counter is ONLY cleared when version.json agrees (or is unreachable) —
+     a marker match alone must not reset a pending mismatch count */
+  fetch('version.json', { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(j => {
+      const live = String(j?.version || '');
+      if (live && live !== VERSION) { staleCheck('version.json', live); return; }
+      sessionStorage.removeItem(GUARD_KEY);
+    })
+    .catch(() => sessionStorage.removeItem(GUARD_KEY)); /* offline: nothing to compare */
+})();
+console.info(`%cGeeChat ${VERSION}`, 'background:#31B875;color:#fff;padding:2px 8px;border-radius:3px;font-weight:bold');
 
 /* ═══════════ THEME ENGINE ═══════════ */
 function computeAuto() {
@@ -828,7 +859,7 @@ function bindGlobalEvents() {
   if ('serviceWorker' in navigator) {
     /* query-busted registration: the browser must re-fetch the SW script
        itself instead of trusting its HTTP cache (stale SW = stale modules) */
-    navigator.serviceWorker.register('sw.js?v=' + VERSION).then(reg => {
+    navigator.serviceWorker.register('sw.js?v=' + VERSION, { updateViaCache: 'none' }).then(reg => {
       reg.addEventListener('updatefound', () => {
         const nw = reg.installing;
         nw?.addEventListener('statechange', () => {

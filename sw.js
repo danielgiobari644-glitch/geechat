@@ -5,11 +5,12 @@
 
    Strategy
    - navigations: network-first → cached shell fallback (offline banner shows)
-   - static assets: network-first → cache fallback (offline only) — never serve
+   - static assets: network-first with HTTP cache bypassed (cache: 'reload') —
+     a host that sends Cache-Control: max-age on .js otherwise keeps serving
      a stale module next to fresh ones: mixed bundles break Firestore paths
    - everything else (data APIs, media CDN, fonts): network only  */
 
-const VERSION = 'geechat-v2.0.6';
+const VERSION = 'geechat-v2.0.7';
 const SHELL = [
   './',
   './index.html',
@@ -53,7 +54,7 @@ self.addEventListener('fetch', event => {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'reload' })
         .then(res => {
           const copy = res.clone();
           caches.open(VERSION).then(c => c.put('./index.html', copy)).catch(() => { });
@@ -66,7 +67,7 @@ self.addEventListener('fetch', event => {
 
   if (STATIC_RE.test(url.pathname)) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'reload' })
         .then(res => {
           const copy = res.clone();
           caches.open(VERSION).then(c => c.put(req, copy)).catch(() => { });
