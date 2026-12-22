@@ -24,10 +24,8 @@ import {
   fmtClock, contextMenu,
 } from './ui.js';
 import { TicTacToe } from './engine-ttt.js';
-import { ConnectFour } from './engine-c4.js';
-import { Chess } from './engine-chess.js';
 
-const ENGINES = { ttt: TicTacToe, c4: ConnectFour, chess: Chess };
+const ENGINES = { ttt: TicTacToe };
 window.__GEE_ENGINES = ENGINES;
 
 let session = null;   // active session object
@@ -50,7 +48,7 @@ export function openGame(gameId, opts = {}) {
 }
 
 export function openRoom(roomId, gameId) {
-  startSession({ kind: 'room', roomId, gameId: gameId || 'chess' });
+  startSession({ kind: 'room', roomId, gameId: gameId || 'tictactoe' });
 }
 
 export function teardownGame() {
@@ -165,7 +163,7 @@ async function inviteFriendDialog(gameId, bestOf, modeModal) {
 /* ═══════════ SESSION BOOTSTRAP ═══════════ */
 function baseSession(partial) {
   return {
-    kind: 'room', roomId: '', gameId: 'chess',
+    kind: 'room', roomId: '', gameId: 'tictactoe',
     bestOf: 1, difficulty: 'medium',
     room: null, state: null, symbols: { host: '', guest: '' },
     selected: -1, over: false, drawMode: false,
@@ -177,6 +175,11 @@ function startSession(partial) {
   teardownGame();
   session = baseSession(partial);
   const meta = GAME_META[session.gameId];
+  if (!meta) { /* rooms whose game has been retired */
+    toast('This game is no longer available - try Tic Tac Toe instead.', 'info', 3600);
+    closeGameScreen();
+    return;
+  }
   const gs = ensureGameScreen();
   gs.classList.remove('hidden');
   gs.dataset.game = session.gameId;
@@ -706,8 +709,17 @@ function renderBoard() {
   const slot = $('[data-board]');
   if (!slot) return;
   if (s.gameId === 'tictactoe') renderTTT(slot, s);
-  else if (s.gameId === 'connect4') renderC4(slot, s);
-  else renderChess(slot, s);
+  else renderUnavailable(slot, s);
+}
+
+/* legacy rooms referencing retired games */
+function renderUnavailable(slot) {
+  slot.innerHTML = `<div style="text-align:center;padding:26px 10px">
+    <p style="font-weight:700;margin:0 0 6px">This game is no longer available.</p>
+    <p class="muted" style="font-size:13px;margin:0 0 14px">Chess and Connect 4 have been retired - Tic Tac Toe is still going strong.</p>
+    <button class="btn primary" data-unavail-back>Back</button>
+  </div>`;
+  $('[data-unavail-back]', slot).onclick = () => backFromGame();
 }
 
 /* — Tic Tac Toe — */
@@ -755,145 +767,6 @@ async function playTTT(cell) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
-/* — Connect Four — */
-function renderC4(slot, s) {
-  const engine = ENGINES.c4;
-  const st = engine.status(s.state);
-  const winLine = st?.line || [];
-  const meta = GAME_META.connect4;
-  /* engine row 0 = bottom → draw visual rows top-first */
-  const at = (vr, c) => s.state.board[(5 - vr) * 7 + c];
-  const visIndex = (vr, c) => (5 - vr) * 7 + c;
-  slot.innerHTML = `
-    <div class="c4-board">
-      ${Array.from({ length: 7 }, (_, c) => `<button class="c4-col-hit" data-col="${c}" aria-label="Drop in column ${c + 1}" ${s.over || !canPlayNow() ? 'disabled' : ''}></button>`).join('')}
-      <div class="c4-grid" role="grid">
-        ${Array.from({ length: 42 }, (_, k) => {
-    const vr = Math.floor(k / 7), c = k % 7;
-    const i = visIndex(vr, c);
-    const v = at(vr, c);
-    return `<span class="c4-cell ${winLine.includes(i) ? 'win' : ''} ${s.state.lastMove === i ? 'last' : ''}">
-            ${v ? `<span class="c4-disc ${v === 'R' ? 'red' : 'yellow'} ${s.state.lastMove === i ? 'drop' : ''}"></span>` : ''}
-          </span>`;
-  }).join('')}
-      </div>
-    </div>`;
-  $$('[data-col]', slot).forEach(b => b.onclick = () => playC4(+b.dataset.col));
-}
-
-async function playC4(col) {
-  const s = session;
-  const engine = ENGINES.c4;
-  if (!canPlayNow()) return;
-  try {
-    if (s.kind === 'local') {
-      s.state = engine.apply(s.state, col);
-      afterLocalMove();
-    } else {
-      await submitMove(s.room.id, r => {
-        const next = engine.apply(r.state, col);
-        const st = engine.status(next);
-        return { next, patch: moveEndPatch(st, r) };
-      });
-    }
-  } catch (e) { toast(e.message, 'error'); }
-}
-
-/* — Chess — */
-const GLYPHS = { K: '♔', Q: '♕', R: '♖', B: '♗', N: '♘', P: '♙', k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
-
-function renderChess(slot, s) {
-  const engine = ENGINES.chess;
-  const flipped = s.kind === 'room' ? mySymbol(s.room) === 'b' : false;
-  const lastMoves = s.lastMoveIdx || [];
-  const inCheck = engine.inCheck(s.state);
-  const kingSq = inCheck ? engine.kingSq(s.state, s.state.turn) : -1;
-  const order = flipped ? [...Array(64).keys()].reverse() : [...Array(64).keys()];
-  const targets = s.selected >= 0 && canPlayNow()
-    ? engine.movesFrom(s.state, s.selected).map(m => m.to) : [];
-  const fromTargets = new Set(targets);
-
-  slot.innerHTML = `<div class="chess-board ${flipped ? 'flipped' : ''}">
-    ${order.map(i => {
-    const p = s.state.board[i];
-    const file = i % 8, rank = 8 - Math.floor(i / 8);
-    return `<button class="ch-cell ${Math.floor(i / 8 + i) % 2 ? 'light' : 'dark'} ${s.selected === i ? 'sel' : ''}
-        ${fromTargets.has(i) ? 'target' : ''} ${i === kingSq ? 'check' : ''} ${lastMoves.includes(i) ? 'lastm' : ''}"
-        data-sq="${i}" data-file="${file}" data-rank="${rank}"
-        aria-label="${'abcdefgh'[file]}${rank}${p ? `, ${engine.colorOf(p) === 'w' ? 'white' : 'black'} ${p.toUpperCase()}` : ''}">
-        ${p ? `<span class="ch-piece ${engine.colorOf(p) === 'w' ? 'white' : 'black'}">${GLYPHS[p]}</span>` : ''}
-        ${fromTargets.has(i) ? '<i class="ch-dot"></i>' : ''}
-      </button>`;
-  }).join('')}
-  </div>`;
-  $$('[data-sq]', slot).forEach(b => b.onclick = () => chessSquare(+b.dataset.sq));
-}
-
-async function chessSquare(sq) {
-  const s = session;
-  const engine = ENGINES.chess;
-  if (s.over || !canPlayNow()) return;
-  const p = s.state.board[sq];
-  if (s.selected >= 0) {
-    const mv = engine.findMove(s.state, s.selected, sq);
-    const promos = engine.movesFrom(s.state, s.selected).filter(m => m.to === sq && m.promo);
-    if (promos.length) return choosePromotion(promos);
-    if (mv) {
-      s.lastMoveIdx = [mv.from, mv.to];
-      return submitChess(mv);
-    }
-  }
-  if (p && engine.colorOf(p) === s.state.turn) {
-    s.selected = s.selected === sq ? -1 : sq;
-    renderBoard();
-  } else {
-    s.selected = -1;
-    renderBoard();
-  }
-}
-
-function choosePromotion(promos) {
-  const s = session;
-  const engine = ENGINES.chess;
-  const m = openModal({
-    title: 'Promote your pawn',
-    body: `<div class="mode-grid" style="grid-template-columns:repeat(4,1fr)">
-      ${['Q', 'R', 'B', 'N'].map(k => `<button class="mode-card" data-promo="${k}"><span class="ch-piece white" style="font-size:34px">${GLYPHS[s.state.turn === 'w' ? k : k.toLowerCase()]}</span><b>${k === 'N' ? 'Knight' : k === 'B' ? 'Bishop' : k === 'R' ? 'Rook' : 'Queen'}</b></button>`).join('')}
-    </div>`,
-  });
-  $$('[data-promo]', m.el).forEach(b => b.onclick = () => {
-    const mv = promos.find(p2 => p2.promo === b.dataset.promo);
-    m.close();
-    if (mv) {
-      s.lastMoveIdx = [mv.from, mv.to];
-      submitChess(mv);
-    }
-  });
-}
-
-async function submitChess(mv) {
-  const s = session;
-  const engine = ENGINES.chess;
-  try {
-    if (s.kind === 'local') {
-      s.state = engine.makeMove(s.state, mv);
-      afterLocalMove();
-    } else {
-      await submitMove(s.room.id, r => {
-        const next = engine.makeMove(r.state, mv);
-        const st = engine.status(next, r.positions || null);
-        const positions = { ...(r.positions || {}) };
-        const key = engine.posKey(r.state);
-        positions[key] = (positions[key] || 0) + 1;
-        return { next, patch: { ...moveEndPatch(st, r), positions } };
-      });
-    }
-  } catch (e) { toast(e.message, 'error'); }
-}
-
-/* patch builder: refresh the turn deadline; match finalization (scores,
-   match record, notifications) happens atomically in finalizeMatch so the
-   result can never be recorded twice */
 function moveEndPatch(st, room) {
   const patch = {
     turnDeadline: room.turnMs ? Date.now() + room.turnMs : 0,
@@ -930,13 +803,8 @@ function aiMoveSoon() {
     const st0 = engine.status(session.state);
     if (st0.over) return;
     try {
-      if (meta.engine === 'chess') {
-        const mv = engine.bestMove(session.state, session.difficulty);
-        if (mv) { session.lastMoveIdx = [mv.from, mv.to]; session.state = engine.makeMove(session.state, mv); }
-      } else {
-        const move = engine.bestMove(session.state, session.difficulty);
-        if (move !== undefined && move >= 0) session.state = engine.apply(session.state, move);
-      }
+      const move = engine.bestMove(session.state, session.difficulty);
+      if (move !== undefined && move >= 0) session.state = engine.apply(session.state, move);
       const st = engine.status(session.state);
       if (st.over) {
         session.over = true;
@@ -1011,7 +879,6 @@ function renderStatus() {
   } else {
     if (s.kind === 'local') txt = s.state.turn === meta.symbols[0] ? 'Your move.' : 'The AI is thinking…';
     else txt = s.state.turn === mySym ? 'Your move.' : 'Waiting for your opponent…';
-    if (s.gameId === 'chess' && engine.inCheck(s.state)) txt += ' Check!';
   }
   el.textContent = txt;
 }

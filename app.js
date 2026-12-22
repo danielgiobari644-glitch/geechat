@@ -23,6 +23,11 @@ import * as notificationsView from './notifications.js';
 import * as profileView from './profile.js';
 import * as settingsView from './settings.js';
 import * as adminView from './admin.js';
+import * as homeView from './home.js';
+import * as dailyView from './daily.js';
+import * as momentsView from './moments.js';
+import { initPWA } from './pwa.js';
+import { composeDialog } from './compose.js';
 import { playChime } from './notifications.js';
 import { requestToJoinGroup, joinPublicGroup } from './database.js';
 import { initKlipy } from './klipy.js';
@@ -35,7 +40,7 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '2.0.9';
+const VERSION = '3.0.0';
 
 /* Stale-bundle guard. Two independent freshness probes:
    1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
@@ -257,6 +262,21 @@ async function startApp() {
   }));
   initKlipy();
   adminView.initAdmin();
+  initPWA();
+  /* Daily Question watcher: powers the home card + a toast when a new
+     question goes live (no global fan-out needed) */
+  appUnsubs.push(homeView.watchQuestion((q, countOnly) => {
+    if (q && !countOnly && booted) {
+      state.unread.dq = 1;
+      if (state.settings?.notif?.social !== false) {
+        toast('The Daily Question is live!', 'info', 6000, {
+          label: 'Answer', onClick: () => go('daily'),
+        });
+        playChime();
+      }
+      updateBadges();
+    }
+  }));
   /* keep the public gaming-stats snapshot fresh (profile cards, rankings) */
   setTimeout(() => syncMyStats().catch(() => { }), 4000);
   startPresence();
@@ -265,7 +285,7 @@ async function startApp() {
   $('#authScreen').classList.add('hidden');
   $('#appShell').classList.remove('hidden');
   booted = true;
-  state.view = 'chats';
+  state.view = 'home';
   renderAll();
   paintLogos(document);
   renderIcons(document);
@@ -409,7 +429,7 @@ function bindChatsMid(mid) {
   const search = $('#chatSearch', mid);
   search.oninput = debounce(e => { chatQuery = e.target.value; renderChatsMid(); }, 160);
   $$('[data-filter]', mid).forEach(b => b.onclick = () => { chatFilter = b.dataset.filter; renderChatsMid(); });
-  $('[data-compose]', mid).onclick = composeDialog;
+  $('[data-compose]', mid).onclick = composeNewConversation;
   $$('[data-conv]', mid).forEach(b => b.onclick = () => {
     const conv = state.convList.find(c => c.id === b.dataset.conv);
     if (conv) openConversation(conv);
@@ -448,50 +468,9 @@ async function openConversationById(id) {
   } catch (e) { toast('Can\'t open that conversation', 'error'); }
 }
 
-/* compose: start a new conversation */
-function composeDialog() {
-  const m = openModal({
-    title: 'New conversation',
-    body: `
-      <label class="field" style="background:var(--surface)">
-        <span class="field-ico">${icon('at-sign')}</span>
-        <input id="cmpUser" placeholder="Message someone by username…" spellcheck="false" autocomplete="off"/>
-      </label>
-      <div id="cmpResult"></div>
-      <div style="font-size:12.5px;font-weight:700;color:var(--text-2);margin:14px 0 6px">YOUR FRIENDS</div>
-      <div id="cmpFriends">${state.friends.length
-      ? state.friends.map(f => `
-          <button class="item" data-fuid="${esc(f.uid)}">
-            ${avatarHTML(f, 'sm', f.online && isRecentlyActive(f) && f.settings?.showOnline !== false)}
-            <span class="item-body"><span class="item-name">${esc(f.displayName)}</span><span class="item-preview">@${esc(f.username)}</span></span>
-          </button>`).join('')
-      : `<p class="muted" style="font-size:13.5px;margin:4px 0">No friends yet — search a username above or add friends from Discover.</p>`}</div>`,
-  });
-  const input = $('#cmpUser', m.el);
-  let found = null;
-  input.oninput = debounce(async () => {
-    const box = $('#cmpResult', m.el);
-    const u = input.value.trim().toLowerCase().replace(/^@/, '');
-    found = null;
-    if (!u) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="skeleton" style="height:56px;border-radius:14px"></div>`;
-    try { found = await getUserByUsername(u); } catch { found = null; }
-    if (!found) { box.innerHTML = ''; return; }
-    if (found.uid === state.user.uid || (state.blocked || []).includes(found.uid)) { box.innerHTML = ''; return; }
-    box.innerHTML = `<button class="item" data-found>${avatarHTML(found, 'sm', found.online && isRecentlyActive(found))}
-      <span class="item-body"><span class="item-name">${esc(found.displayName)}</span><span class="item-preview">@${esc(found.username)}${state.friends.some(f => f.uid === found.uid) ? '' : ' · not in friends yet'}</span></span></button>`;
-    $('[data-found]', box).onclick = () => startDmWith(found);
-    renderIcons(box);
-  }, 300);
-  $$('[data-fuid]', m.el).forEach(b => b.onclick = () => {
-    const f = state.friends.find(x => x.uid === b.dataset.fuid);
-    if (f) startDmWith(f);
-  });
-  async function startDmWith(profile) {
-    m.close();
-    const conv = await openDm(profile.uid);
-    openConversation({ ...conv, peerUid: profile.uid });
-  }
+/* compose: start a new conversation (shared dialog lives in compose.js) */
+function composeNewConversation() {
+  composeDialog(profile => { /* opened via window.app.openConversation inside compose.js */ });
 }
 
 /* ═══════════ DISCOVER VIEW ═══════════ */
@@ -685,7 +664,10 @@ function renderGamingStatsCard(u) {
 /* ═══════════ ROUTING ═══════════ */
 function renderMid() {
   switch (state.view) {
+    case 'home': homeView.render(); break;
     case 'chats': renderChatsMid(); break;
+    case 'daily': dailyView.render(); break;
+    case 'moments': momentsView.render(); break;
     case 'friends': friendsView.renderMid(); break;
     case 'groups': groupsView.renderMid(); break;
     case 'discover': renderDiscoverMid(); break;
@@ -713,6 +695,34 @@ function renderWorkspace() {
         $('[data-es-action="discover"]', ws)?.addEventListener('click', () => go('discover'));
       }
       break;
+    case 'home':
+    case 'daily':
+    case 'moments': {
+      const ws = $('#workspace');
+      ws.classList.add('deco');
+      ws.innerHTML = state.view === 'daily'
+        ? `<div class="empty-state" style="height:100%">
+             <div class="es-ico">${icon('trophy')}</div>
+             <h3>The Daily Question</h3>
+             <p>One question a day for the whole community — answer, like and reply from the panel.</p>
+           </div>`
+        : state.view === 'moments'
+          ? `<div class="empty-state" style="height:100%">
+               <div class="es-ico">${icon('camera')}</div>
+               <h3>Moments</h3>
+               <p>Share photos, clips, GIFs and voice notes that vanish after 24 hours — pick your audience before publishing.</p>
+               <button class="btn btn-primary btn-sm" data-es-action="newmoment">Create a moment</button>
+             </div>`
+          : `<div class="empty-state" style="height:100%">
+               <span class="logo-mark lg" data-logo></span>
+               <h3 style="margin-top:12px">Your GeeChat home</h3>
+               <p>Moments, The Daily Question and your chats live in the panel — pick a chat to open it here.</p>
+             </div>`;
+      renderIcons(ws);
+      paintLogos(ws);
+      $('[data-es-action="newmoment"]', ws)?.addEventListener('click', () => import('./moments.js').then(m => m.render && document.querySelector('[data-moment-new]')?.click()));
+      break;
+    }
     case 'friends': friendsView.renderWorkspace(); break;
     case 'groups': groupsView.renderWorkspace(); break;
     case 'discover': renderDiscoverWorkspace(); break;
@@ -741,8 +751,15 @@ function renderAll() { renderMid(); renderWorkspace(); renderIcons(document); up
 
 function go(view) {
   if (view === 'games') { closeHub(); openHub(); return; }
+  const prev = state.view;
+  if (prev !== view) {
+    if (prev === 'daily') dailyView.teardown();
+    if (prev === 'moments') momentsView.teardown();
+    if (prev === 'home') homeView.teardown();
+  }
   state.view = view;
-  $$('#railNav .rail-btn, .tabbar .rail-btn').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  $$('#railNav .rail-btn, .tabbar .rail-btn, .tabbar .tab-center').forEach(b =>
+    b.classList.toggle('active', b.dataset.view === view || (view === 'chats' && b.dataset.view === 'home')));
   if (view !== 'chats') {
     $('#workspace').classList.remove('open');
     chat.teardownChat();
@@ -760,8 +777,20 @@ function go(view) {
 }
 bus.on('nav:go', view => go(view));
 
+/* deep links from notifications: daily:<qid> · moment:<id> */
+bus.on('nav:link', link => {
+  if (link.startsWith('daily:')) { go('daily'); return; }
+  if (link.startsWith('moment:')) {
+    go('moments');
+    import('./moments.js').then(m => m.openMomentById?.(link.slice(7)));
+    return;
+  }
+});
+bus.on('dq:answer:mine', () => homeView.setAnswered(true));
+
 function bindRail() {
-  $$('#railNav .rail-btn').forEach(b => b.onclick = () => go(b.dataset.view));  $('#railTheme').onclick = () => {
+  $$('#railNav .rail-btn').forEach(b => b.onclick = () => go(b.dataset.view));
+  $('#railTheme').onclick = () => {
     /* cycle auto → light → dark → auto */
     const order = ['auto', 'light', 'dark'];
     const next = order[(order.indexOf(themePref()) + 1) % 3];
@@ -769,27 +798,36 @@ function bindRail() {
     saveSettings({ theme: next }).catch(() => {});
     toast(next === 'auto' ? 'Theme: automatic (day light / night dark)' : `Theme: ${next}`, 'info', 1800);
   };
-  $('#installBtn')?.addEventListener('click', async () => {
-    const ep = window.__installEvent;
-    if (!ep) { toast('Use your browser menu → “Install app” to install GeeChat.', 'info', 4200); return; }
-    ep.prompt();
-    const { outcome } = await ep.userChoice;
-    if (outcome === 'accepted') { $('#installBtn').classList.add('hidden'); toast('GeeChat installed!', 'success'); }
-    window.__installEvent = null;
+  $('#installBtn')?.addEventListener('click', () => {
+    import('./pwa.js').then(m => m.installNow());
   });
 
-  /* mobile tab bar */
+  /* mobile bottom bar — the reference layout: Chats · Explore · ⦿ Moments ·
+     The Daily Question · Highlights */
   const tabbar = document.createElement('div');
   tabbar.className = 'tabbar';
-  tabbar.innerHTML = ['chats', 'friends', 'games', 'discover', 'notifications'].map(v => `
-    <button class="rail-btn" data-view="${v}">
-      <span class="rail-ico">${icon(v === 'chats' ? 'message-circle' : v === 'friends' ? 'users' : v === 'games' ? 'gamepad-2' : v === 'groups' ? 'users-round' : v === 'discover' ? 'compass' : 'bell')}</span>
-      <span class="rail-label"></span>
-      <span class="rail-badge red" data-badge="${v}" hidden></span>
-    </button>`).join('');
+  tabbar.innerHTML = `
+    <button class="rail-btn" data-view="home">
+      <span class="rail-ico">${icon('house')}</span><span class="rail-label">Chats</span>
+      <span class="rail-badge red" data-badge="home" hidden></span>
+    </button>
+    <button class="rail-btn" data-view="discover">
+      <span class="rail-ico">${icon('compass')}</span><span class="rail-label">Explore</span>
+    </button>
+    <button class="tab-center" data-view="moments" aria-label="Moments">
+      <span class="tab-center-btn"><span data-logo></span></span>
+      <span class="rail-label">Moments</span>
+    </button>
+    <button class="rail-btn" data-view="daily">
+      <span class="rail-ico">${icon('trophy')}</span><span class="rail-label">The Daily<br/>Question</span>
+    </button>
+    <button class="rail-btn" data-view="profile">
+      <span class="rail-ico">${icon('star')}</span><span class="rail-label">Highlights</span>
+    </button>`;
   $('#appShell').appendChild(tabbar);
-  $$('.tabbar .rail-btn').forEach(b => b.onclick = () => go(b.dataset.view));
+  $$('.tabbar .rail-btn, .tabbar .tab-center').forEach(b => b.onclick = () => go(b.dataset.view));
   renderIcons(tabbar);
+  paintLogos(tabbar);
 }
 
 function updateBadges() {
@@ -803,13 +841,21 @@ function updateBadges() {
   set($('#badgeNotifs'), state.notifs?.filter(n => !n.read).length || 0);
   set($('#badgeFriends'), state.friendRequests?.length || 0);
   set($('#badgeGroups'), state.groupInvites?.filter(i => i.kind === 'invite').length || 0);
-  set($('.tabbar [data-badge="chats"]'), state.unread.chats);
-  set($('.tabbar [data-badge="notifications"]'), state.notifs?.filter(n => !n.read).length || 0);
+  set($('.tabbar [data-badge="home"]'), state.unread.chats);
+  const bellBadge = $('[data-hbell-badge]');
+  if (bellBadge) {
+    const n = state.notifs?.filter(x => !x.read).length || 0;
+    bellBadge.hidden = !n;
+    bellBadge.textContent = n > 99 ? '99+' : n;
+  }
 }
 
 function updateHeaderBits() {
-  /* rail install visibility */
-  if (window.__installEvent) $('#installBtn')?.classList.remove('hidden');
+  /* rail install visibility (owned by pwa.js) */
+  import('./pwa.js').then(m => {
+    const st = m.installStatus();
+    $('#installBtn')?.classList.toggle('hidden', st.installed);
+  }).catch(() => { });
 }
 
 /* ═══════════ GLOBAL EVENTS ═══════════ */
@@ -843,16 +889,9 @@ function bindGlobalEvents() {
           if (await confirmDialog({ title: 'Sign out', message: 'Sign out of GeeChat on this device?', okLabel: 'Sign out' })) await signOut(auth);
         } },
       ];
-      if (window.__installEvent) items.splice(2, 0, { icon: 'download', label: 'Install app', onClick: () => $('#installBtn').click() });
+      items.splice(2, 0, { icon: 'download', label: 'Install app', onClick: () => import('./pwa.js').then(m => m.installNow()) });
       contextMenu(items, avBtn);
     }
-  });
-
-  /* PWA install prompt */
-  window.addEventListener('beforeinstallprompt', e => {
-    e.preventDefault();
-    window.__installEvent = e;
-    $('#installBtn')?.classList.remove('hidden');
   });
 
   /* service worker + update toast */

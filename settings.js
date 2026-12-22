@@ -123,6 +123,11 @@ function renderPanel() {
         ${toggleRow({ key: 'groups', label: 'Group alerts', sub: 'Group messages and events', checked: n.groups !== false })}
         ${toggleRow({ key: 'friendRequests', label: 'Friend request alerts', checked: n.friendRequests !== false })}
         ${toggleRow({ key: 'previews', label: 'Show message previews', sub: 'Display message content in alerts', checked: n.previews !== false })}
+      </div>
+      <div class="card">
+        <h3>${icon('star')} Social</h3>
+        ${toggleRow({ key: 'social', label: 'The Daily Question', sub: 'New question alerts and answer activity', checked: n.social !== false })}
+        ${toggleRow({ key: 'moments', label: 'Moments', sub: 'Reactions and replies to your moments', checked: n.moments !== false })}
       </div>`;
   } else if (section === 'account') {
     body = `
@@ -132,6 +137,13 @@ function renderPanel() {
       ? 'You signed in with Google — password management happens with your Google account.'
       : 'Change your password. You\'ll need to confirm your current password.'}</p>
         ${state.user?.providerData?.[0]?.providerId === 'google.com' ? '' : `<button class="btn btn-secondary btn-sm" data-change-pw>${icon('pen-line')} Change password</button>`}
+      </div>
+      <div class="card">
+        <h3>${icon('download')} App</h3>
+        <div class="setting-row">
+          <div class="setting-label"><b data-install-status>Install GeeChat</b><small>Full-screen, app-like access from your home screen</small></div>
+          <button class="btn btn-primary btn-sm" data-install-app>Install</button>
+        </div>
       </div>
       <div class="card">
         <h3>${icon('log-out')} Session</h3>
@@ -225,6 +237,14 @@ function bindPanel(ws, settings, privacy) {
     toast('Background notifications disconnected', 'info');
     renderPanel();
   });
+
+  import('./pwa.js').then(m => {
+    const st = m.installStatus();
+    const row = $('[data-install-app]', ws);
+    if (!row) return;
+    if (st.installed) { row.textContent = 'Installed ✓'; row.disabled = true; row.classList.replace('btn-primary', 'btn-secondary'); }
+    else row.onclick = () => m.installNow();
+  }).catch(() => { });
 
   $('[data-change-pw]', ws)?.addEventListener('click', changePasswordDialog);
   $('[data-signout]', ws)?.addEventListener('click', async () => {

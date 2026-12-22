@@ -16,37 +16,25 @@ import {
 import { state, addUnsub } from './store.js';
 import { createNotification } from './database.js';
 import { TicTacToe } from './engine-ttt.js';
-import { ConnectFour } from './engine-c4.js';
-import { Chess } from './engine-chess.js';
 
-const ENGINES = { ttt: TicTacToe, c4: ConnectFour, chess: Chess };
+const ENGINES = { ttt: TicTacToe };
+
+/* retired built-ins — hidden from every list; legacy rooms show a notice */
+const RETIRED_RE = /^(chess|connect\s*-?4|connectfour)$/i;
+const isRetired = g => RETIRED_RE.test(String(g?.id || '')) || RETIRED_RE.test(String(g?.title || '').trim());
 
 /* ═══════════ BUILT-IN GAMES ═══════════ */
 export const BUILT_IN_GAMES = [
-  {
-    id: 'chess', title: 'Chess', builtin: true, status: 'approved',
-    category: 'Classic board', modes: ['solo', 'multiplayer'], featured: true,
-    plays: 0, rating: 4.9,
-    description: 'The classic game of strategy with full rules — castling, en passant, promotion and more. Play the AI or challenge anyone worldwide.',
-  },
   {
     id: 'tictactoe', title: 'Tic Tac Toe', builtin: true, status: 'approved',
     category: 'Quick play', modes: ['solo', 'multiplayer'], featured: true,
     plays: 0, rating: 4.7,
     description: 'Three in a row wins. Simple to learn, hard to master — take on a smart AI or a friend in best-of series.',
   },
-  {
-    id: 'connect4', title: 'Connect 4', builtin: true, status: 'approved',
-    category: 'Classic board', modes: ['solo', 'multiplayer'], featured: true,
-    plays: 0, rating: 4.8,
-    description: 'Drop your discs and build a row of four — horizontally, vertically or diagonally — before your rival does.',
-  },
 ];
 
 export const GAME_META = {
-  chess: { engine: 'chess', symbols: ['w', 'b'], turnMs: 0, name: 'Chess' },
   tictactoe: { engine: 'ttt', symbols: ['X', 'O'], turnMs: 30000, name: 'Tic Tac Toe' },
-  connect4: { engine: 'c4', symbols: ['R', 'Y'], turnMs: 30000, name: 'Connect 4' },
 };
 
 export function engineFor(gameId) {
@@ -133,7 +121,7 @@ export function watchApprovedGames(cb) {
      composite indexes haven't been deployed — sorted client-side */
   const primary = query(collection(db, 'games'), where('status', '==', 'approved'), orderBy('createdAt', 'desc'), limit(60));
   const fallback = query(collection(db, 'games'), where('status', '==', 'approved'), limit(60));
-  return addUnsub(watchWithFallback(primary, fallback, rows => cb(byNewest('createdAt')(rows))));
+  return addUnsub(watchWithFallback(primary, fallback, rows => cb(byNewest('createdAt')(rows.filter(g => !isRetired(g))))));
 }
 export function watchAllGames(cb) {
   const q = query(collection(db, 'games'), orderBy('updatedAt', 'desc'), limit(100));
@@ -178,7 +166,7 @@ export function watchMySubmissions(cb) {
   if (!state.user) { cb([]); return () => { }; }
   const primary = query(collection(db, 'gameSubmissions'), where('ownerId', '==', state.user.uid), orderBy('updatedAt', 'desc'), limit(50));
   const fallback = query(collection(db, 'gameSubmissions'), where('ownerId', '==', state.user.uid), limit(50));
-  return addUnsub(watchWithFallback(primary, fallback, rows => cb(byNewest('updatedAt')(rows))));
+  return addUnsub(watchWithFallback(primary, fallback, rows => cb(byNewest('updatedAt')(rows.filter(g => !isRetired(g))))));
 }
 export function watchPendingSubmissions(cb) {
   const primary = query(collection(db, 'gameSubmissions'), where('status', '==', 'pending'), orderBy('submittedAt', 'desc'), limit(60));

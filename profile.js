@@ -1,17 +1,24 @@
 /* GeeChat — profile.js
-   Own profile: view + edit (photo, name, bio), account info. */
+   Own profile: view + edit (photo, name, bio), featured Daily Question
+   answer recognition, Moments Highlights and Close Circle management. */
 
 import { state, bus } from './store.js';
 import { saveProfile } from './database.js';
 import { uploadImageFile, imgThumb } from './media.js';
+import { watchMyHighlights } from './social.js';
 import {
   $, $$, esc, icon, renderIcons, avatarHTML, toast, fmtDate, openModal,
 } from './ui.js';
+
+let hlUnsub = null;
+let highlights = [];
 
 export function render() {
   const me = state.me || {};
   const mid = $('#midPanel');
   const ws = $('#workspace');
+  hlUnsub?.();
+  hlUnsub = watchMyHighlights(rows => { highlights = rows; paintHighlights(ws); paintHighlightsMid(mid); });
 
   mid.innerHTML = `
     <div class="mid-head">
@@ -22,15 +29,18 @@ export function render() {
           <b style="font-size:16px">${esc(me.displayName || '')}</b>
           <span class="uname" style="color:var(--primary);font-weight:600;font-size:13.5px">@${esc(me.username || '')}</span>
           ${me.bio ? `<p class="muted" style="font-size:13px;margin:0;max-width:26ch">${esc(me.bio)}</p>` : ''}
+          ${featuredBadge(me)}
         </div>
         <div class="stat-row" style="justify-content:center;margin-top:16px">
           <div class="stat"><b>${state.friends.length}</b><span>Friends</span></div>
           <div class="stat"><b>${state.groups.length}</b><span>Groups</span></div>
+          <div class="stat"><b>${(me.closeCircle || []).length}</b><span>Close Circle</span></div>
         </div>
         <button class="btn btn-primary btn-sm" data-edit-profile style="margin-top:16px">${icon('pen-line')} Edit profile</button>
       </div>
     </div>
     <div class="list-scroll" style="padding-top:10px">
+      <div data-hl-mid></div>
       <div class="card">
         <h3>${icon('info')} Account</h3>
         <div class="setting-row"><div class="setting-label"><b>Username</b></div><span class="muted">@${esc(me.username || '')}</span></div>
@@ -42,6 +52,7 @@ export function render() {
   renderIcons(mid);
   $('[data-edit-profile]', mid).onclick = editDialog;
   $('[data-goto-settings]', mid).onclick = () => bus.emit('nav:go', 'settings');
+  paintHighlightsMid(mid);
 
   ws.classList.add('deco');
   ws.innerHTML = `
@@ -53,8 +64,15 @@ export function render() {
             <h2>${esc(me.displayName || '')}</h2>
             <div class="uname">@${esc(me.username || '')}</div>
             ${me.bio ? `<div class="bio">${esc(me.bio)}</div>` : '<div class="bio muted">No bio yet — tell people a little about yourself.</div>'}
+            ${featuredBadge(me)}
           </div>
         </div>
+      </div>
+      <div class="card" data-hl-ws></div>
+      <div class="card">
+        <h3>${icon('heart-handshake')} Close Circle</h3>
+        <p class="muted" style="font-size:13.5px;margin:0 0 12px">People who can see Moments you share only with your Close Circle.</p>
+        <button class="btn btn-secondary btn-sm" data-manage-cc>${icon('users')} Manage Close Circle (${(me.closeCircle || []).length})</button>
       </div>
       <div class="card">
         <h3>${icon('pen-line')} Edit profile</h3>
@@ -77,10 +95,65 @@ export function render() {
       ${gamingCard()}
     </div></div>`;
   renderIcons(ws);
+  paintHighlights(ws);
   $('#pfBio', ws).value = me.bio || '';
   $('[data-save-profile]', ws).onclick = saveFromForm;
   $('#pfPhoto', ws).addEventListener('change', onPhotoPicked);
   $('[data-goto-games]', ws)?.addEventListener('click', () => bus.emit('nav:go', 'games'));
+  $('[data-manage-cc]', ws)?.addEventListener('click', () => import('./moments.js').then(m => m.openCloseCircleManager()));
+}
+
+/* featured Daily Question answer — written by the admin only (rules) */
+function featuredBadge(me) {
+  const fa = me.featuredAnswer;
+  if (!fa) return '';
+  return `<div class="feat-answer-badge">
+    <span>${icon('award')}</span>
+    <span><b>Featured answer</b><small>“${esc(String(fa.text || '').slice(0, 60))}${(fa.text || '').length > 60 ? '…' : ''}”</small></span>
+  </div>`;
+}
+
+function highlightsHTML(editable) {
+  return highlights.length ? `<div class="hl-rail">
+    ${highlights.map(h => `
+      <button class="hl-circle" data-hl="${esc(h.id)}" title="${esc(h.title)}">
+        ${h.coverUrl ? `<img src="${esc(imgThumb(h.coverUrl, 160))}" alt=""/>`
+      : `<span class="hl-ico">${icon('star')}</span>`}
+        <small>${esc(h.title)}</small>
+      </button>`).join('')}
+    </div>` : `<p class="muted" style="font-size:13px;margin:0">${editable ? 'No Highlights yet — keep favourite Moments here from the Moments → Archive tab.' : 'No Highlights yet.'}</p>`;
+}
+
+function paintHighlightsMid(mid) {
+  const el = $('[data-hl-mid]', mid);
+  if (!el) return;
+  el.innerHTML = `<div class="card"><h3>${icon('star')} Highlights</h3>${highlightsHTML(true)}</div>`;
+  renderIcons(el);
+  bindHighlights(el);
+}
+
+function paintHighlights(ws) {
+  const el = $('[data-hl-ws]', ws);
+  if (!el) return;
+  el.innerHTML = `<h3>${icon('star')} Moments Highlights</h3>
+    <p class="muted" style="font-size:13px;margin:0 0 10px">Permanent collections built from your archived Moments. Shown on your profile per their visibility.</p>
+    ${highlightsHTML(true)}`;
+  renderIcons(el);
+  bindHighlights(el);
+}
+
+function bindHighlights(root) {
+  $$('[data-hl]', root).forEach(b => b.onclick = () => {
+    import('./moments.js').then(() => {
+      bus.emit('nav:go', 'moments');
+      import('./moments.js').then(m => m.render());
+    });
+  });
+}
+
+export function teardownProfile() {
+  try { hlUnsub?.(); } catch { /* */ }
+  hlUnsub = null;
 }
 
 /* gaming profile: lifetime stats + recent matches (all derived from real

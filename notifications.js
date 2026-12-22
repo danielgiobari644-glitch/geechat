@@ -61,6 +61,12 @@ function notifIcon(n) {
     case 'game_moderation': return { i: 'shield-ban', cls: '' };
     case 'match_won': return { i: 'trophy', cls: '' };
     case 'match_lost': return { i: 'shield-x', cls: '' };
+    case 'dq_like': return { i: 'heart', cls: '' };
+    case 'dq_reply': return { i: 'message-circle', cls: '' };
+    case 'dq_featured': return { i: 'award', cls: 'request' };
+    case 'moment_reaction': return { i: 'smile', cls: '' };
+    case 'moment_reply': return { i: 'message-circle', cls: '' };
+    case 'mention': return { i: 'at-sign', cls: 'request' };
     default: return { i: 'message-circle', cls: '' };
   }
 }
@@ -106,6 +112,8 @@ function navigate(n) {
   if (link.startsWith('chat:')) {
     bus.emit('nav:go', 'chats');
     window.app?.openConversationById(link.slice(5));
+  } else if (link.startsWith('daily:') || link.startsWith('moment:')) {
+    bus.emit('nav:link', link);
   } else if (link.startsWith('game:')) {
     /* game:<gameId>:<roomId> — join the room live */
     const [, gameId, roomId] = link.split(':');

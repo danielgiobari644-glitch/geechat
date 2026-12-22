@@ -2,7 +2,7 @@
 <html lang="en" data-theme="light">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>GeeChat — Connect. Chat. Belong.</title>
 <meta name="description" content="GeeChat is a modern, real-time messaging platform. Chat instantly with friends and groups, share media, create polls and quizzes, and more." />
 <meta name="theme-color" content="#168B50" media="(prefers-color-scheme: light)" />
@@ -19,7 +19,7 @@
 it to its own constant and force-reloads once on mismatch, so a
 stale service-worker cache can never run old JavaScript against a
 new deployment. */
-window.GEECHAT_BUILD = '2.0.9';
+window.GEECHAT_BUILD = '3.0.0';
 </script>
 <script>
 /* Theme pre-boot: apply persisted theme before first paint (no flash of wrong theme). */
@@ -181,6 +181,7 @@ window.__geechatThemePref = pref;
 <span class="wordmark">Gee<span>Chat</span></span>
 </div>
 <div class="rail-nav" id="railNav">
+<button class="rail-btn" data-view="home" aria-label="Home"><span class="rail-ico" data-icon="house"></span><span class="rail-label">Home</span><span class="rail-badge" id="badgeHome" hidden></span></button>
 <button class="rail-btn" data-view="chats" aria-label="Chats"><span class="rail-ico" data-icon="message-circle"></span><span class="rail-label">Chats</span><span class="rail-badge" id="badgeChats" hidden></span></button>
 <button class="rail-btn" data-view="friends" aria-label="Friends"><span class="rail-ico" data-icon="users"></span><span class="rail-label">Friends</span><span class="rail-badge" id="badgeFriends" hidden></span></button>
 <button class="rail-btn" data-view="groups" aria-label="Groups"><span class="rail-ico" data-icon="users-round"></span><span class="rail-label">Groups</span><span class="rail-badge" id="badgeGroups" hidden></span></button>

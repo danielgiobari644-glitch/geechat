@@ -537,7 +537,7 @@ function bindMessageEvents(slot) {
       openRoom(meta.invite.roomId, meta.id || id);
       return;
     }
-    if (meta.builtin || ['chess', 'tictactoe', 'connect4'].includes(id)) {
+    if (meta.builtin || id === 'tictactoe') {
       const { openGame } = await import('./gameplay.js');
       openGame(id);
     } else {

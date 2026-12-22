@@ -22,8 +22,10 @@ import {
 } from './ui.js';
 import { previewGame } from './creator.js';
 import { gameThumb as hubThumb } from './games.js';
+import { watchAllQuestions } from './social.js';
 
 const SECTIONS = [
+  { id: 'daily', name: 'The Daily Question', icon: 'trophy' },
   { id: 'games', name: 'Games management', icon: 'gamepad-2' },
   { id: 'reports', name: 'Reports', icon: 'flag' },
   { id: 'media', name: 'Media service', icon: 'clapperboard' },
@@ -89,15 +91,225 @@ function bindAdminStreams() {
     reports = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     if (section === 'reports' || section === 'overview') renderPanel();
   }, () => { reports = []; }));
+  unsubs.push(watchAllQuestions(rows => {
+    questions = rows;
+    if (section === 'daily') renderDailyPanel();
+  }));
 }
 
 function renderPanel() {
   const ws = $('#workspace');
   ws.classList.add('deco');
-  if (section === 'games') renderGamesPanel(ws);
+  if (section === 'daily') renderDailyPanel();
+  else if (section === 'games') renderGamesPanel(ws);
   else if (section === 'reports') renderReports(ws);
   else if (section === 'media') renderMedia(ws);
   else renderOverview(ws);
+}
+
+/* ── The Daily Question dashboard ───────────────────────────────────── */
+let questions = [];
+let dqView = 'published';   /* published | scheduled | draft | archived */
+let dqOpenQ = null;         /* question whose answers are being reviewed */
+let dqAnswersList = [], dqSearch = '';
+let dqUnsubs = [];
+
+export function gotoDailySection() {
+  section = 'daily';
+  $$('#midPanel [data-section]').forEach(x => x.classList.toggle('active', x.dataset.section === 'daily'));
+  renderPanel();
+}
+
+function dqStatusChip(q) {
+  const open = q.status === 'published' && (!q.closesAt || (q.closesAt.toMillis?.() ?? 0) > Date.now());
+  return q.status === 'published'
+    ? (open ? '<span class="chip green btn-xs">Live</span>' : '<span class="chip amber btn-xs">Closed</span>')
+    : q.status === 'scheduled' ? '<span class="chip amber btn-xs">Scheduled</span>'
+      : q.status === 'draft' ? '<span class="chip btn-xs">Draft</span>'
+        : '<span class="chip red btn-xs">Archived</span>';
+}
+
+function renderDailyPanel() {
+  const ws = $('#workspace');
+  const tabs = ['published', 'scheduled', 'draft', 'archived'];
+  const list = questions.filter(q => q.status === dqView);
+  if (dqOpenQ) { renderDQAnswers(ws); return; }
+  ws.innerHTML = `
+    <div class="page-wrap scroll-y"><div class="page-narrow wide">
+      <div class="row-split" style="margin-bottom:12px">
+        <div class="row-gap">
+          ${tabs.map(t => `<button class="chip ${dqView === t ? 'active' : ''}" data-dqtab="${t}">${t[0].toUpperCase() + t.slice(1)} <span class="n">${questions.filter(q => q.status === t).length}</span></button>`).join('')}
+        </div>
+        <button class="btn btn-primary btn-sm" data-dq-new>${icon('plus')} New question</button>
+      </div>
+      <div class="admin-list">
+        ${list.length ? list.map(q => `
+          <div class="admin-game" data-dqq="${esc(q.id)}">
+            <div class="grow">
+              <b>${esc(q.question)}</b>
+              <small>${q.answerCount || 0} answers · ${q.closesAt?.toDate ? `closes ${q.closesAt.toDate().toLocaleString()}` : 'no deadline yet'}</small>
+            </div>
+            ${dqStatusChip(q)}
+            <div class="member-actions">
+              ${q.status === 'published' ? `<button class="btn btn-secondary btn-xs" data-dqans="${esc(q.id)}">${icon('inbox')} Answers</button>` : ''}
+              ${q.status !== 'published' && q.status !== 'archived' ? `<button class="btn btn-primary btn-xs" data-dqpub="${esc(q.id)}">${icon('send')} Publish</button>` : ''}
+              <button class="btn btn-secondary btn-xs" data-dqedit="${esc(q.id)}">${icon('pen-line')}</button>
+              ${q.status === 'published' ? `<button class="btn btn-secondary btn-xs" data-dqarch="${esc(q.id)}">${icon('archive')}</button>` : ''}
+              <button class="btn btn-danger btn-xs" data-dqdel="${esc(q.id)}">${icon('trash-2')}</button>
+            </div>
+          </div>`).join('')
+        : `<div class="empty-state"><div class="es-ico">${icon('trophy')}</div><h3>No ${esc(dqView)} questions</h3><p>Create one and the whole community gets a reason to come back tomorrow.</p></div>`}
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h3>${icon('bar-chart-3')} Participation</h3>
+        <div class="stat-row">
+          <div class="stat"><b>${questions.filter(q => q.status === 'published').length}</b><span>Live</span></div>
+          <div class="stat"><b>${questions.reduce((n, q) => n + (q.answerCount || 0), 0)}</b><span>Total answers</span></div>
+          <div class="stat"><b>${Math.round(questions.reduce((n, q) => n + (q.answerCount || 0), 0) / Math.max(1, questions.filter(q => q.status === 'archived' || q.status === 'published').length))}</b><span>Avg per question</span></div>
+        </div>
+      </div>
+    </div></div>`;
+  renderIcons(ws);
+  $$('[data-dqtab]', ws).forEach(b => b.onclick = () => { dqView = b.dataset.dqtab; renderDailyPanel(); });
+  $('[data-dq-new]', ws).onclick = () => openQuestionEditor(null);
+  $$('[data-dqedit]', ws).forEach(b => b.onclick = () => openQuestionEditor(questions.find(q => q.id === b.dataset.dqedit)));
+  $$('[data-dqpub]', ws).forEach(b => b.onclick = () => {
+    const { publishQuestion } = window.__social || {};
+    import('./social.js').then(m => m.publishQuestion(questions.find(q => q.id === b.dataset.dqpub), 1))
+      .then(() => toast('Question published — closes in 24h', 'success'))
+      .catch(e => toast(e.message, 'error'));
+  });
+  $$('[data-dqarch]', ws).forEach(b => b.onclick = () => import('./social.js').then(m => m.archiveQuestion(b.dataset.dqarch)).then(() => toast('Archived', 'success', 1500)));
+  $$('[data-dqdel]', ws).forEach(b => b.onclick = async () => {
+    if (await confirmDialog({ title: 'Delete question', message: 'Delete this question and close its answers page? Answers already submitted stay in the database.', okLabel: 'Delete', danger: true })) {
+      import('./social.js').then(m => m.deleteQuestion(b.dataset.dqdel)).then(() => toast('Question deleted', 'success', 1500));
+    }
+  });
+  $$('[data-dqans]', ws).forEach(b => b.onclick = () => openDQAnswers(b.dataset.dqans));
+}
+
+function openQuestionEditor(q) {
+  const m = openModal({
+    title: q ? 'Edit question' : 'New Daily Question',
+    body: `
+      <label class="field" style="background:var(--surface)"><span class="field-ico">${icon('help-circle')}</span>
+        <input id="dqeQ" maxlength="200" value="${esc(q?.question || '')}" placeholder="The question (e.g. What is one lesson life has taught you?)"/></label>
+      <label class="field" style="background:var(--surface)"><span class="field-ico">${icon('align-left')}</span>
+        <input id="dqeDesc" maxlength="160" value="${esc(q?.description || '')}" placeholder="Short supporting description (optional)"/></label>
+      <div class="row-split" style="margin-top:6px">
+        <div class="setting-label"><b>Close after publishing</b><small>Answers close automatically at the deadline</small></div>
+        <select id="dqeDays" style="border:1px solid var(--border);background:var(--surface);border-radius:10px;padding:8px 12px">
+          ${[1, 2, 3, 7].map(d => `<option value="${d}" ${d === 1 ? 'selected' : ''}>${d} day${d > 1 ? 's' : ''}</option>`).join('')}
+        </select>
+      </div>
+      <div class="row-split" style="margin-top:10px">
+        <div class="setting-label"><b>Schedule publishing</b><small>Leave empty to save as a draft</small></div>
+        <input id="dqeWhen" type="datetime-local" style="border:1px solid var(--border);background:var(--surface);border-radius:10px;padding:8px 12px"/>
+      </div>`,
+    foot: `<button class="btn btn-secondary btn-sm" data-cancel>Cancel</button>
+           <button class="btn btn-primary btn-sm" data-save>${q ? 'Save changes' : 'Save draft'}</button>
+           ${!q || q.status !== 'published' ? `<button class="btn btn-sm btn-primary" data-savepub>${icon('send')} Save &amp; publish</button>` : ''}`,
+  });
+  renderIcons(m.el);
+  $('[data-cancel]', m.el).onclick = m.close;
+  const save = async (publish) => {
+    const text = $('#dqeQ', m.el).value.trim();
+    if (!text) { toast('The question can\'t be empty', 'error'); return; }
+    const desc = $('#dqeDesc', m.el).value.trim();
+    const days = Number($('#dqeDays', m.el).value);
+    const when = $('#dqeWhen', m.el).value ? new Date($('#dqeWhen', m.el).value) : null;
+    const social = await import('./social.js');
+    try {
+      if (q) {
+        await social.updateQuestion(q.id, { question: text, description: desc });
+        if (publish) await social.publishQuestion({ ...q, question: text, description: desc, publishAt: q.publishAt }, days);
+      } else if (publish) {
+        const id = await social.createQuestion({ question: text, description: desc });
+        await social.publishQuestion({ id, publishAt: null }, days);
+      } else if (when && when.getTime() > Date.now()) {
+        await social.createQuestion({ question: text, description: desc, publishAt: when });
+      } else {
+        await social.createQuestion({ question: text, description: desc });
+      }
+      toast(publish ? 'Published — the community can answer now' : 'Saved', 'success');
+      m.close();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  $('[data-save]', m.el).onclick = () => save(false);
+  $('[data-savepub]', m.el)?.addEventListener('click', () => save(true));
+}
+
+function openDQAnswers(qid) {
+  dqOpenQ = questions.find(q => q.id === qid);
+  dqSearch = '';
+  dqUnsubs.forEach(fn => { try { fn(); } catch { /* */ } });
+  dqUnsubs = [];
+  dqUnsubs.push(watchAnswers(qid, rows => { dqAnswersList = rows; if (dqOpenQ) renderDQAnswers(); }));
+  renderDQAnswers();
+}
+
+function renderDQAnswers(ws) {
+  ws = ws || $('#workspace');
+  ws.classList.add('deco');
+  const q = dqOpenQ;
+  const rows = dqAnswersList.filter(a =>
+    !dqSearch || `${a.displayName} ${a.username} ${a.text}`.toLowerCase().includes(dqSearch.toLowerCase()));
+  const featured = dqAnswersList.find(a => a.featured);
+  ws.innerHTML = `
+    <div class="page-wrap scroll-y"><div class="page-narrow wide">
+      <div class="row-split" style="margin-bottom:12px">
+        <div class="row-gap">
+          <button class="icon-btn" data-dqback>${icon('arrow-left')}</button>
+          <div><b style="font-size:15px">${esc(q?.question || '')}</b>
+            <div class="muted" style="font-size:12.5px">${dqAnswersList.length} answers · ${dqAnswersList.reduce((n, a) => n + (a.likeCount || 0), 0)} likes · ${dqAnswersList.reduce((n, a) => n + (a.replyCount || 0), 0)} replies</div></div>
+        </div>
+      </div>
+      <div class="searchbar" style="margin-bottom:10px">${icon('search')}
+        <input id="dqASearch" placeholder="Search answers…" value="${esc(dqSearch)}"/></div>
+      ${featured ? `<div class="card" style="border-color:var(--warn)"><h3>${icon('award')} Featured answer</h3>
+        <div class="row-gap">${avatarHTML(featured, 'sm')}<div class="grow"><b style="font-size:14px">${esc(featured.displayName)}</b>
+        <div class="muted" style="font-size:12.5px">@${esc(featured.username)}</div></div>
+        <button class="btn btn-secondary btn-xs" data-unfeat="${esc(featured.id)}">${icon('x')} Unfeature</button></div>
+        <p style="margin:10px 0 0;font-size:14px">${esc(featured.text)}</p></div>` : ''}
+      <div class="admin-list">
+        ${rows.length ? rows.map(a => `
+          <div class="admin-game" data-da="${esc(a.id)}">
+            ${avatarHTML(a, 'sm')}
+            <div class="grow"><b style="font-weight:600;font-size:14px">${esc(a.displayName)}</b> ${a.featured ? '<span class="chip amber btn-xs">featured</span>' : ''}
+              <small>${esc(a.text.slice(0, 140))}${a.text.length > 140 ? '…' : ''}</small>
+              <small>${a.likeCount || 0} likes · ${a.replyCount || 0} replies · ${a.createdAt?.toMillis ? new Date(a.createdAt.toMillis()).toLocaleString() : ''}</small>
+            </div>
+            <div class="member-actions">
+              ${!a.featured ? `<button class="btn btn-primary btn-xs" data-feat="${esc(a.id)}">${icon('award')} Feature</button>` : ''}
+              <button class="btn btn-danger btn-xs" data-dadel="${esc(a.id)}">${icon('trash-2')}</button>
+            </div>
+          </div>`).join('')
+        : `<p class="muted" style="padding:10px">No answers match.</p>`}
+      </div>
+    </div></div>`;
+  renderIcons(ws);
+  $('[data-dqback]', ws).onclick = () => { dqOpenQ = null; dqUnsubs.forEach(fn => { try { fn(); } catch { /* */ } }); dqUnsubs = []; renderDailyPanel(); };
+  $('#dqASearch', ws).oninput = debounceInput(e => { dqSearch = e.target.value; renderDQAnswers(); });
+  $$('[data-feat]', ws).forEach(b => b.onclick = () => {
+    const a = dqAnswersList.find(x => x.id === b.dataset.feat);
+    import('./social.js').then(m => m.featureAnswer(q, a)).then(() => toast('Featured — the author has been notified', 'success')).catch(e => toast(e.message, 'error'));
+  });
+  $$('[data-unfeat]', ws).forEach(b => b.onclick = () => {
+    const a = dqAnswersList.find(x => x.id === b.dataset.unfeat);
+    import('./social.js').then(m => m.unfeatureAnswer(q, a)).then(() => toast('No longer featured', 'info', 1600));
+  });
+  $$('[data-dadel]', ws).forEach(b => b.onclick = async () => {
+    const a = dqAnswersList.find(x => x.id === b.dataset.dadel);
+    if (a && await confirmDialog({ title: 'Remove answer', message: `Remove ${a.displayName}'s answer? This also removes it from their profile if featured.`, okLabel: 'Remove', danger: true })) {
+      const { deleteAnswer: del } = await import('./social.js');
+      del(q, a).then(() => toast('Answer removed', 'success', 1500)).catch(e => toast(e.message, 'error'));
+    }
+  });
+}
+
+function debounceInput(fn) {
+  let t;
+  return e => { clearTimeout(t); t = setTimeout(() => fn(e), 150); };
 }
 
 /* ── games management ──────────────────────────────────────────────── */

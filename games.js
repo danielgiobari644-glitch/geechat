@@ -29,38 +29,6 @@ let hubOpen = false;
 
 /* ── hand-drawn SVG thumbnails (no external assets) ─────────────────── */
 export function gameThumb(id) {
-  if (id === 'chess') {
-    /* flat isometric-ish board with king, rook and pawns */
-    return `<svg viewBox="0 0 200 170" class="gt" role="img" aria-label="Chess">
-      <defs>
-        <linearGradient id="gc4a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#EFD3A0"/><stop offset="1" stop-color="#D9A96A"/></linearGradient>
-        <linearGradient id="gc4b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C89050"/><stop offset="1" stop-color="#A9723A"/></linearGradient>
-      </defs>
-      <ellipse cx="100" cy="150" rx="80" ry="12" fill="rgba(23,43,34,.12)"/>
-      <path d="M30 104 L100 76 L170 104 L100 132 Z" fill="url(#gc4a)"/>
-      <path d="M30 104 L100 132 L100 146 L30 118 Z" fill="url(#gc4b)"/>
-      <path d="M170 104 L100 132 L100 146 L170 118 Z" fill="#8F5E2E"/>
-      <g opacity=".5" stroke="#B87B3F" stroke-width="2">
-        <path d="M65 91 L135 119 M100 76 L100 132 M135 91 L65 119"/>
-      </g>
-      <g fill="#2E2A26">
-        <path d="M74 84 Q76 70 84 68 Q92 70 94 84 L94 92 Q84 96 74 92 Z"/>
-        <circle cx="84" cy="62" r="8"/>
-        <rect x="82.6" y="47" width="2.8" height="8" rx="1.4"/>
-        <rect x="78.8" y="50" width="10.4" height="2.8" rx="1.4"/>
-        <path d="M58 100 Q60 88 66 87 Q72 88 74 100 L74 105 Q66 108 58 105 Z"/>
-        <circle cx="66" cy="82" r="5.5"/>
-      </g>
-      <g fill="#F7EBD3">
-        <path d="M118 100 L124 84 Q126 82 128 84 L134 100 Q126 104 118 100 Z"/>
-        <circle cx="126" cy="80" r="7"/>
-        <path d="M112 78 Q114 70 118 69 Q122 70 124 78 Z"/>
-        <circle cx="118" cy="64" r="5.5"/>
-        <path d="M104 94 L108 84 Q110 82 112 84 L116 94 Q110 97 104 94 Z"/>
-        <circle cx="110" cy="80" r="4.8"/>
-      </g>
-    </svg>`;
-  }
   if (id === 'tictactoe') {
     /* precise 3×3 grid with X / O pieces centred in cells */
     return `<svg viewBox="0 0 200 170" class="gt" role="img" aria-label="Tic Tac Toe">
@@ -76,34 +44,6 @@ export function gameThumb(id) {
       <circle cx="137" cy="48" r="12" fill="none" stroke="#2D8FC4" stroke-width="6.5"/>
       <circle cx="100" cy="85" r="12" fill="none" stroke="#2D8FC4" stroke-width="6.5"/>
       <circle cx="100" cy="122" r="12" fill="none" stroke="#2D8FC4" stroke-width="6.5"/>
-    </svg>`;
-  }
-  if (id === 'connect4') {
-    /* blue rack, 7×6 holes, gravity-filled red/yellow discs */
-    const holes = [];
-    for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 7; c++) {
-        const cx = 50.5 + c * 16.5, cy = 40 + r * 15;
-        holes.push(`<circle cx="${cx}" cy="${cy}" r="6.4" fill="#F5F9F7"/>`);
-      }
-    }
-    const discs = [];
-    const fills = { 0: 2, 1: 3, 2: 1, 3: 4, 4: 2, 5: 0, 6: 3 };
-    const palette = ['#E5484D', '#F2C33C'];
-    for (let c = 0; c < 7; c++) {
-      for (let r = 5; r > 5 - fills[c]; r--) {
-        const cx = 50.5 + c * 16.5, cy = 40 + r * 15;
-        discs.push(`<circle cx="${cx}" cy="${cy}" r="6.4" fill="${palette[(c + r) % 2]}" stroke="rgba(0,0,0,.14)"/>`);
-      }
-    }
-    return `<svg viewBox="0 0 200 170" class="gt" role="img" aria-label="Connect 4">
-      <ellipse cx="100" cy="152" rx="76" ry="10" fill="rgba(23,43,34,.12)"/>
-      <path d="M34 118 L44 148 L56 148 L48 118 Z" fill="#1B6FA8"/>
-      <path d="M166 118 L156 148 L144 148 L152 118 Z" fill="#1B6FA8"/>
-      <rect x="38" y="26" width="124" height="102" rx="12" fill="#2D8FC4"/>
-      <rect x="38" y="26" width="124" height="12" rx="6" fill="#3D9BD4"/>
-      ${holes.join('')}
-      ${discs.join('')}
     </svg>`;
   }
   /* community game placeholder */
@@ -408,7 +348,7 @@ function bindSectionCards(box) {
     if (!code) return;
     try {
       const room = await joinByCode(code);
-      openGame(room.game || 'chess', { roomId: room.id });
+      openGame(room.game || 'tictactoe', { roomId: room.id });
     } catch (e) { toast(e.message, 'error'); }
   });
   $$('[data-room-join]', box).forEach(b => b.onclick = async () => {
@@ -419,7 +359,7 @@ function bindSectionCards(box) {
     try {
       const { joinRoom } = await import('./gamesdb.js');
       await joinRoom(r.id);
-      openGame(r.game || 'chess', { roomId: r.id });
+      openGame(r.game || 'tictactoe', { roomId: r.id });
     } catch (e) {
       toast(e.message, 'error');
       b.disabled = false;
