@@ -144,6 +144,10 @@ function renderPanel() {
           <div class="setting-label"><b data-install-status>Install GeeChat</b><small>Full-screen, app-like access from your home screen</small></div>
           <button class="btn btn-primary btn-sm" data-install-app>Install</button>
         </div>
+        <div class="setting-row">
+          <div class="setting-label"><b>Interactive tutorial</b><small>Replay the guided walkthrough across the app</small></div>
+          <button class="btn btn-secondary btn-sm" data-replay-tour>Start tour</button>
+        </div>
       </div>
       <div class="card">
         <h3>${icon('log-out')} Session</h3>
@@ -246,6 +250,9 @@ function bindPanel(ws, settings, privacy) {
     else row.onclick = () => m.installNow();
   }).catch(() => { });
 
+  $('[data-replay-tour]', ws)?.addEventListener('click', () => {
+    import('./tutorial.js').then(m => m.start());
+  });
   $('[data-change-pw]', ws)?.addEventListener('click', changePasswordDialog);
   $('[data-signout]', ws)?.addEventListener('click', async () => {
     const ok = await confirmDialog({ title: 'Sign out', message: 'Sign out of GeeChat on this device?', okLabel: 'Sign out' });

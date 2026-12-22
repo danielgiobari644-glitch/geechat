@@ -348,7 +348,6 @@ function shortPreview(m) {
     : m.type === 'audio' ? '🎤 Voice message' : m.type === 'file' ? `📎 ${m.mediaName || 'File'}`
     : m.type === 'poll' ? '📊 Poll' : m.type === 'quiz' ? '🧠 Quiz'
     : m.type === 'gif' ? 'GIF' : m.type === 'sticker' ? 'Sticker'
-    : m.type === 'game_share' ? `🎮 ${m.gameMeta?.title || 'Game'}${m.gameMeta?.invite ? ' — invitation' : ''}`
     : (m.text || 'Message');
 }
 
@@ -391,9 +390,6 @@ function bubbleContent(m, out) {
       return `<img class="gif-bubble" src="${esc(m.mediaURL)}" alt="GIF" loading="lazy" data-lightbox="${esc(m.mediaURL)}"/>`;
     case 'sticker':
       return `<img class="sticker-bubble" src="${esc(m.mediaURL)}" alt="Sticker" loading="lazy"/>`;
-    case 'game_share':
-      /* games were removed — legacy messages stay readable as text */
-      return `<div class="media-caption">🎮 ${esc(m.gameMeta?.title || 'Shared a game')}${m.text ? `<br/>${linkify(esc(m.text))}` : ''}</div>`;
     case 'file':
       return `<a class="file-card" href="${esc(m.mediaURL)}" target="_blank" rel="noopener">
           <span class="file-ico">${icon('file-text')}</span>
@@ -917,7 +913,7 @@ function stagePending(conv, payload) {
 }
 
 export async function deliver(conv, payload, opts = {}) {
-  if (!payload.text?.trim() && !payload.mediaURL && !payload.pollId && !payload.quizId && !payload.gameMeta) return;
+  if (!payload.text?.trim() && !payload.mediaURL && !payload.pollId && !payload.quizId) return;
   try {
     let id;
     if (conv.type === 'dm') id = await sendDmFirstMessage(otherUid(conv), payload);

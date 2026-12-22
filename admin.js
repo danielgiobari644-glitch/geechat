@@ -1,6 +1,6 @@
 /* GeeChat — admin.js
-   Admin console: The Daily Question pipeline, moderation reports,
-   media-service (Klipy) configuration and platform statistics.
+   Admin console: game approval pipeline, games management, moderation
+   reports, media-service (Klipy) configuration and platform statistics.
 
    Access is decided by Firebase authorization, not by anything a user can
    edit: the signed-in account's verified email must be the primary admin
@@ -9,50 +9,16 @@
 
 import { state, bus } from './store.js';
 import {
-  db, auth, collection, query, where, orderBy, limit, onSnapshot,
-  updateDoc, doc, deleteDoc, setDoc, serverTimestamp,
+  saveKlipyConfig, clearKlipyConfig, isAdminNow, watchAdminState,
+  PRIMARY_ADMIN_EMAIL,
+} from './admin-config.js';
+import {
+  db, collection, query, orderBy, limit, onSnapshot, updateDoc, doc,
 } from './firebase.js';
 import {
   $, $$, esc, icon, renderIcons, toast, openModal, confirmDialog, avatarHTML,
-  fmtBytes, timeAgoShort,
 } from './ui.js';
-import { watchAllQuestions } from './social.js';
-
-/* ═══ admin authorization ═══ */
-export const PRIMARY_ADMIN_EMAIL = 'danielgiobari644@gmail.com';
-
-let adminDocsUnsub = null;
-export function watchAdminState(cb) {
-  const update = adminsDoc => {
-    const email = (auth.currentUser?.email || '').toLowerCase();
-    const verified = !!auth.currentUser?.emailVerified;
-    const inList = !!(adminsDoc && adminsDoc.emails?.some(e => String(e).toLowerCase() === email));
-    cb(!!email && verified && (email === PRIMARY_ADMIN_EMAIL || inList));
-  };
-  adminDocsUnsub?.();
-  adminDocsUnsub = onSnapshot(doc(db, 'system_config', 'admins'), s => update(s.exists() ? s.data() : null),
-    () => update(null));
-  return () => { adminDocsUnsub?.(); adminDocsUnsub = null; };
-}
-
-export function isAdminNow() {
-  const email = (auth.currentUser?.email || '').toLowerCase();
-  return !!email && auth.currentUser?.emailVerified
-    && (email === PRIMARY_ADMIN_EMAIL || !!state.isAdmin);
-}
-
-/* ═══ Klipy media-service configuration (Firestore-held, live) ═══ */
-export async function saveKlipyConfig({ apiKey, enabled = true }) {
-  await setDoc(doc(db, 'system_config', 'klipy'), {
-    apiKey: String(apiKey || '').trim(),
-    enabled: !!enabled,
-    provider: 'Klipy',
-    updatedAt: serverTimestamp(),
-  }, { merge: true });
-}
-export async function clearKlipyConfig() {
-  await deleteDoc(doc(db, 'system_config', 'klipy'));
-}
+import { watchAllQuestions, watchAnswers } from './social.js';
 
 const SECTIONS = [
   { id: 'daily', name: 'The Daily Question', icon: 'trophy' },
@@ -119,7 +85,7 @@ function bindAdminStreams() {
   }, () => { reports = []; }));
   unsubs.push(watchAllQuestions(rows => {
     questions = rows;
-    if (section === 'daily') renderDailyPanel();
+    if (section === 'daily' || section === 'overview') renderPanel();
   }));
 }
 
@@ -353,17 +319,16 @@ function renderReports(ws) {
   $$('[data-rp-resolve]', ws).forEach(b => b.onclick = () =>
     updateDoc(doc(db, 'reports', b.dataset.rpResolve), { status: 'resolved', resolvedAt: new Date().toISOString() })
       .then(() => toast('Report resolved', 'success')).catch(e => toast(e.message, 'error')));
-
 }
 
 function reportCard(r) {
   const when = r.createdAt?.toDate ? r.createdAt.toDate().toLocaleString() : '';
   return `<div class="admin-game">
-    <span class="notif-ico">${icon(r.targetType === 'message' ? 'message-circle' : 'user')}</span>
+    <span class="notif-ico">${icon(r.targetType === 'message' ? 'message-circle' : r.targetType === 'moment' ? 'camera' : 'user')}</span>
     <div class="grow">
       <b>${esc(r.reason || 'Report')}</b>
       <small>${esc(r.targetType || '')} · ${esc(r.targetId || '')} · by ${esc(r.reporterId || '')} · ${esc(when)}</small>
-      ${r.details ? `<small style="color:var(--danger)">${esc(String(r.details).slice(0, 160))}</small>` : ''}
+      ${r.details ? `<small class="gh-reject">${esc(String(r.details).slice(0, 160))}</small>` : ''}
     </div>
     <div class="row-gap" style="gap:6px">
       <button class="btn btn-primary btn-xs" data-rp-resolve="${esc(r.id)}">${icon('check')} Resolve</button>
@@ -373,16 +338,16 @@ function reportCard(r) {
 
 /* ── media service (Klipy) ─────────────────────────────────────────── */
 function renderMedia(ws) {
-  const klipyConfigured = !!state.capabilities.gif;
+  const klipyReady = !!(state.capabilities.gif || state.capabilities.klipyConfigured);
   ws.innerHTML = `
     <div class="page-wrap scroll-y"><div class="page-narrow">
       <div class="card">
         <h3>${icon('clapperboard')} GIF &amp; sticker service (Klipy)</h3>
         <p class="muted" style="font-size:13.5px">The credential is stored in <code>system_config/klipy</code> and streamed to the app in real time — users never need to refresh after a change. It is never written into the source code.</p>
-        <p class="muted" style="font-size:13px">Status: <b class="${klipyConfigured ? 'ok-text' : ''}">${klipyConfigured ? 'Configured — GIFs &amp; stickers are live' : 'Not configured yet'}</b></p>
+        <p class="muted" style="font-size:13px">Status: <b class="${klipyReady ? 'ok-text' : ''}">${klipyReady ? 'Configured — GIFs &amp; stickers are live' : 'Not configured yet'}</b></p>
         <label class="field" style="background:var(--surface)">
           <span class="field-ico">${icon('key-round')}</span>
-          <input id="admKlipyKey" type="password" autocomplete="off" placeholder="${klipyConfigured ? '•••••••••••• (saved — paste a new key to replace)' : 'Paste the Klipy API key'}"/>
+          <input id="admKlipyKey" type="password" autocomplete="off" placeholder="${klipyReady ? '•••••••••••• (saved — paste a new key to replace)' : 'Paste the Klipy API key'}"/>
         </label>
         <div class="row-gap" style="margin-top:12px">
           <button class="btn btn-primary btn-sm" id="admKlipySave">${icon('save')} Save key</button>
@@ -426,32 +391,27 @@ function renderMedia(ws) {
   };
 }
 
-/* ── overview ──────────────────────────────────────────────────────────────────────── */
+/* ── overview ──────────────────────────────────────────────────────── */
 function renderOverview(ws) {
+  const liveQs = questions.filter(q => q.status === 'published').length;
   const totalAnswers = questions.reduce((n, q) => n + (q.answerCount || 0), 0);
+  const openReports = reports.filter(r => !r.status || r.status === 'open').length;
+  const klipyReady = !!(state.capabilities.gif || state.capabilities.klipyConfigured);
   ws.innerHTML = `
     <div class="page-wrap scroll-y"><div class="page-narrow wide">
       <div class="stat-row" style="margin:6px 0 14px">
-        <div class="stat"><b>${questions.filter(q => q.status === 'published').length}</b><span>Live questions</span></div>
+        <div class="stat"><b>${liveQs}</b><span>Live questions</span></div>
         <div class="stat"><b>${totalAnswers}</b><span>Total answers</span></div>
-        <div class="stat"><b>${reports.filter(r => !r.status || r.status === 'open').length}</b><span>Open reports</span></div>
-        <div class="stat"><b>${reports.length}</b><span>Reports lifetime</span></div>
-      </div>
-      <div class="card">
-        <h3>${icon('trophy')} The Daily Question</h3>
-        ${questions.length ? questions.slice(0, 5).map(q => `
-          <div class="setting-row"><div class="setting-label"><b>${esc(q.question)}</b><small>${dqStatusChip(q)}</small></div>
-          <span class="muted">${q.answerCount || 0} answers</span></div>`).join('')
-      : '<p class="muted" style="font-size:13.5px">No questions yet.</p>'}
+        <div class="stat"><b>${openReports}</b><span>Open reports</span></div>
       </div>
       <div class="card">
         <h3>${icon('clapperboard')} GIF &amp; sticker service</h3>
         <div class="setting-row">
           <div class="setting-label"><b>Klipy media key</b>
-            <small>${state.capabilities.gif ? 'Configured — GIFs & stickers are live in every chat.' : 'Not configured yet — paste the key to enable GIFs & stickers app-wide.'}</small>
+            <small>${klipyReady ? 'Configured — GIFs & stickers are live in every chat.' : 'Not configured yet — paste the key to enable GIFs & stickers app-wide.'}</small>
           </div>
-          <button class="btn ${state.capabilities.gif ? 'btn-secondary' : 'btn-primary'} btn-sm" data-go-media>
-            ${state.capabilities.gif ? 'Manage' : 'Set up now'}
+          <button class="btn ${klipyReady ? 'btn-secondary' : 'btn-primary'} btn-sm" data-go-media>
+            ${klipyReady ? 'Manage' : 'Set up now'}
           </button>
         </div>
       </div>
