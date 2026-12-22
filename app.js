@@ -35,7 +35,7 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '2.0.4';
+const VERSION = '2.0.5';
 
 /* Stale-cache guard: index.html carries GEECHAT_BUILD inline (always
    fresh — navigations are network-first). If the JS bundle was served

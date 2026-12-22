@@ -466,8 +466,10 @@ export async function sendDmFirstMessage(peerUid, payload) {
 export async function sendMessage(convId, payload, convSnapshot = null) {
   const uid = state.user.uid;
   const convIdStr = saneId(convId, 'conversation');
-  const msgRef = doc(collection(db, 'conversations', convIdStr, 'messages'));
-  assertDocPath(msgRef.path);   // guards against malformed path concatenation
+  /* addDoc expects a COLLECTION reference and appends its own document id —
+     passing a doc() reference here appended a second auto-id and produced
+     "conversations/{conv}/messages/{id}/{id}" (5 segments) on every send */
+  const msgCol = collection(db, 'conversations', convIdStr, 'messages');
   const convRef = doc(db, 'conversations', convIdStr);
 
   const message = {
@@ -488,7 +490,7 @@ export async function sendMessage(convId, payload, convSnapshot = null) {
     ...(payload.pollId ? { pollId: payload.pollId } : {}),
     ...(payload.quizId ? { quizId: payload.quizId } : {}),
   };
-  await addDoc(msgRef, message);
+  const msgRef = await addDoc(msgCol, message);
 
   const previewText = payload.type === 'poll' ? `📊 ${payload.text || 'Poll'}`
     : payload.type === 'quiz' ? `🧠 ${payload.text || 'Quiz'}`
