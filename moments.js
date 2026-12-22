@@ -14,7 +14,7 @@ import {
   momentLive, canSeeMoment, MOMENT_REACTIONS, extractMentions, notifyMentions,
   AUDIENCE_MODES,
 } from './social.js';
-import { uploadToCloud, cancelUpload, startRecording, stopRecording, imgThumb } from './media.js';
+import { uploadToCloud, startRecording, stopRecording, imgThumb } from './media.js';
 import { openDm } from './database.js';
 import { sendMessage, dmId } from './database.js';
 import {
@@ -143,7 +143,7 @@ function paintBody(live, archive) {
           <b style="font-size:14px">${previewLabel(m)}</b>
           <small class="muted">${m.createdAt?.toMillis ? timeAgoShort(m.createdAt.toMillis()) : ''} · ${(m.viewCount || 0)} views</small>
         </div>
-        ${m.items[0]?.thumb ? `<div class="mom-archive-media"><img src="${esc(imgThumb(m.items[0].thumb, 480))}" alt="Moment preview"/></div>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
+        ${m.items[0]?.thumb ? `<img src="${esc(imgThumb(m.items[0].thumb, 320))}" style="border-radius:12px;max-height:180px;object-fit:cover;width:100%"/>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-xs" data-mview="${esc(m.id)}">${icon('eye')} View</button>
           <button class="btn btn-secondary btn-xs" data-mhl="${esc(m.id)}">${icon('star')} Highlight</button>
@@ -199,69 +199,65 @@ function previewLabel(m) {
 }
 
 /* ═══════════════ COMPOSER ═══════════════ */
-let draft = null;   /* { items:[], audience, allowReplies } */
-let activeMomentUploads = []; /* [{ id, name, kind, progress }] */
+let draft = null;   /* { items:[], audience, allowReplies, uploads:[] } */
 let uploadSeq = 0;
+
+/* ── visible upload state: every in-flight file is a live progress card ── */
+function beginUpload(name) {
+  const id = `up${++uploadSeq}`;
+  draft.uploads.push({ id, name: name || 'file', pct: 0 });
+  paintUploads();
+  return id;
+}
+function progressUpload(id, pct) {
+  const u = draft?.uploads.find(x => x.id === id);
+  if (!u) return;
+  u.pct = pct;
+  const card = document.querySelector(`[data-up="${id}"]`);
+  if (card) {
+    card.querySelector('.mom-upload-bar i').style.width = `${pct}%`;
+    card.querySelector('.mom-upload-pct').textContent = `${pct}%`;
+  }
+}
+function endUpload(id) {
+  if (!draft) return;
+  draft.uploads = draft.uploads.filter(x => x.id !== id);
+  paintUploads();
+}
+function paintUploads() {
+  const m = m_current;
+  const box = m ? $('#momUploads', m.el) : document.getElementById('momUploads');
+  if (!box) return;
+  const ups = draft?.uploads || [];
+  box.innerHTML = ups.length ? `<div class="mom-uploads">${ups.map(u => `
+    <div class="mom-upload" data-up="${esc(u.id)}">
+      <span class="spinner"></span>
+      <span class="mom-upload-info"><b>${esc(u.name)}</b>
+        <span class="mom-upload-bar"><i style="width:${u.pct}%"></i></span>
+      </span>
+      <span class="mom-upload-pct">${u.pct}%</span>
+    </div>`).join('')}</div>` : '';
+  /* the Publish button honestly reflects the uploading state */
+  const btn = m ? $('[data-publish]', m.el) : null;
+  if (btn) {
+    if (ups.length) {
+      if (!btn.disabled) btn.dataset.label = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spinner"></span><span>Uploading…</span>`;
+    } else if (btn.disabled && btn.dataset.label) {
+      btn.disabled = false;
+      btn.innerHTML = btn.dataset.label;
+      renderIcons(btn);
+    }
+  }
+}
 
 function bgGradients() {
   return ['#7C3AED,#A855F7', '#16A34A,#4ADE80', '#0EA5E9,#38BDF8', '#E5484D,#FB7185', '#F59E0B,#FBBF24', '#0F172A,#334155', '#EC4899,#F472B6'];
 }
 
-function syncPublishState(m) {
-  const btn = m?.el ? $('[data-publish]', m.el) : null;
-  if (!btn) return;
-  const busy = activeMomentUploads.length > 0;
-  btn.disabled = busy;
-  btn.innerHTML = busy
-    ? `<span class="spinner" style="width:14px;height:14px;border-width:2px"></span> Uploading…`
-    : `${icon('send')} Publish`;
-  renderIcons(btn);
-}
-
-function renderUploadChipsHTML() {
-  if (!activeMomentUploads.length) return '';
-  return `<div class="mom-upload-list" aria-live="polite">
-    ${activeMomentUploads.map(u => `
-      <div class="uploading-chip" data-up-chip="${esc(u.id)}">
-        <span class="spinner" style="width:15px;height:15px;border-width:2px;color:var(--primary)"></span>
-        <div class="grow" style="min-width:0">
-          <div class="row-split" style="font-size:12.5px;margin-bottom:4px">
-            <b class="ellipsis">Uploading ${esc(u.kind)}: ${esc(u.name)}</b>
-            <span data-up-pct="${esc(u.id)}">${u.progress}%</span>
-          </div>
-          <div class="upload-bar"><i data-up-bar="${esc(u.id)}" style="width:${u.progress}%"></i></div>
-        </div>
-        <button class="up-cancel" data-up-cancel="${esc(u.id)}" title="Cancel upload" aria-label="Cancel upload">${icon('x')}</button>
-      </div>`).join('')}
-  </div>`;
-}
-
-function startMomentUpload(file, kind, m) {
-  const id = `mom-up-${++uploadSeq}`;
-  const entry = { id, name: file.name || kind, kind, progress: 0 };
-  activeMomentUploads.push(entry);
-  paintEditor(m);
-  syncPublishState(m);
-
-  const onProgress = pct => {
-    entry.progress = pct;
-    const pctEl = m?.el ? $(`[data-up-pct="${id}"]`, m.el) : null;
-    const barEl = m?.el ? $(`[data-up-bar="${id}"]`, m.el) : null;
-    if (pctEl) pctEl.textContent = `${pct}%`;
-    if (barEl) barEl.style.width = `${pct}%`;
-  };
-
-  return uploadToCloud(file, kind, { folder: 'geechat/moments', onProgress, signalId: id })
-    .finally(() => {
-      activeMomentUploads = activeMomentUploads.filter(u => u.id !== id);
-      syncPublishState(m);
-      paintEditor(m);
-    });
-}
-
 function openComposer() {
-  draft = { items: [], audience: { mode: 'friends', uids: [] }, allowReplies: true };
-  activeMomentUploads = [];
+  draft = { items: [], audience: { mode: 'friends', uids: [] }, allowReplies: true, uploads: [] };
   const m = openModal({
     title: 'New moment',
     wide: true,
@@ -274,6 +270,7 @@ function openComposer() {
           <button class="mode-card" data-mtype="gif">${icon('clapperboard')}<b>GIF</b><small>Klipy</small></button>
           <button class="mode-card" data-mtype="audio">${icon('mic')}<b>Voice</b><small>Record</small></button>
         </div>
+        <div id="momUploads"></div>
         <div id="momEditor"></div>
         <div class="mom-aud">
           <h3 style="margin:16px 0 8px;font-size:14px">${icon('users')} Who can see this?</h3>
@@ -286,10 +283,6 @@ function openComposer() {
       </div>`,
     foot: `<button class="btn btn-secondary btn-sm" data-cancel>Cancel</button>
            <button class="btn btn-primary btn-sm" data-publish>${icon('send')} Publish</button>`,
-    onClose: () => {
-      activeMomentUploads.forEach(u => cancelUpload(u.id));
-      activeMomentUploads = [];
-    },
   });
   renderIcons(m.el);
   m_current = m;
@@ -309,14 +302,15 @@ function pickType(type, m) {
       const files = [...inp.files].slice(0, 5);
       inp.remove();
       for (const f of files) {
+        const up = beginUpload(f.name);
         try {
-          const up = await startMomentUpload(f, 'image', m);
-          draft.items.push({ type: 'image', url: up.secure_url, thumb: up.secure_url, overlays: [], filter: 'none', durationMs: 5000 });
+          const res = await uploadToCloud(f, 'image', { folder: 'geechat/moments', onProgress: p => progressUpload(up, p) });
+          endUpload(up);
+          draft.items.push({ type: 'image', url: res.secure_url, thumb: res.secure_url, overlays: [], filter: 'none', durationMs: 5000 });
           paintEditor(m);
-        } catch (e) {
-          if (e?.message !== 'Upload cancelled.') toast(e.message, 'error');
-        }
+        } catch (e) { endUpload(up); toast(e.message, 'error'); }
       }
+      paintEditor(m);
     };
     inp.click();
   } else if (type === 'video') {
@@ -325,13 +319,13 @@ function pickType(type, m) {
     inp.onchange = async () => {
       const f = inp.files[0]; inp.remove();
       if (!f) return;
+      const up = beginUpload(f.name);
       try {
-        const up = await startMomentUpload(f, 'video', m);
-        draft.items.push({ type: 'video', url: up.secure_url, thumb: '', overlays: [], filter: 'none', mediaDuration: Math.round((up.duration || 10) * 1000) });
+        const res = await uploadToCloud(f, 'video', { folder: 'geechat/moments', onProgress: p => progressUpload(up, p) });
+        endUpload(up);
+        draft.items.push({ type: 'video', url: res.secure_url, thumb: '', overlays: [], filter: 'none', mediaDuration: Math.round((res.duration || 10) * 1000) });
         paintEditor(m);
-      } catch (e) {
-        if (e?.message !== 'Upload cancelled.') toast(e.message, 'error');
-      }
+      } catch (e) { endUpload(up); toast(e.message, 'error'); }
     };
     inp.click();
   } else if (type === 'text') {
@@ -353,14 +347,12 @@ function pickType(type, m) {
 function paintEditor(m) {
   const ed = $('#momEditor', m.el);
   if (!ed) return;
-  const chips = renderUploadChipsHTML();
-  if (!draft.items.length && !activeMomentUploads.length) {
+  if (!draft.items.length) {
     ed.innerHTML = `<p class="muted" style="font-size:13.5px;margin:14px 0">Pick a moment type above — then add captions, text overlays and choose who can see it.</p>`;
     return;
   }
-  ed.innerHTML = chips + draft.items.map((it, i) => momentItemEditor(it, i)).join('');
+  ed.innerHTML = draft.items.map((it, i) => momentItemEditor(it, i)).join('');
   renderIcons(ed);
-  $$('[data-up-cancel]', ed).forEach(b => b.onclick = () => cancelUpload(b.dataset.upCancel));
   draft.items.forEach((it, i) => bindItemEditor(it, i, m, ed));
 }
 
@@ -454,11 +446,14 @@ async function recordFlow(it, wrap, stop = false) {
     if (stop) {
       const res = await stopRecording();
       if (!res) { toast('Recording too short', 'error'); return; }
-      const voiceFile = new File([res.blob], `voice.${res.ext}`, { type: res.blob.type });
-      const up = await startMomentUpload(voiceFile, 'audio', m_current);
-      it.url = up.secure_url;
-      it.durationMs = Math.max(1000, res.ms);
-      paintEditor(m_current);
+      const up = beginUpload('Voice note');
+      try {
+        const res2 = await uploadToCloud(new File([res.blob], `voice.${res.ext}`, { type: res.blob.type }), 'audio', { folder: 'geechat/moments', onProgress: p => progressUpload(up, p) });
+        endUpload(up);
+        it.url = res2.secure_url;
+        it.durationMs = Math.max(1000, res.ms);
+        paintEditor(m_current);
+      } catch (e) { endUpload(up); toast(e.message, 'error'); }
     } else {
       await startRecording(ms => {
         const b = $('[data-rec-stop]', wrap);
@@ -532,12 +527,14 @@ function pickUids(mode, m) {
 async function publishMoment(m) {
   const btn = $('[data-publish]', m.el);
   if (btn.disabled) return;
-  if (activeMomentUploads.length) { toast('Wait for uploads to finish before publishing', 'info'); return; }
   if (!draft.items.length) { toast('Add a photo, video, GIF, voice note or text first', 'error'); return; }
+  if ((draft.uploads || []).length) { toast('Hold on — your files are still uploading', 'info'); return; }
   const items = draft.items.filter(it => !(it.type === 'text' && !it.text.trim()) && !(it.type === 'audio' && !it.url));
   if (!items.length) { toast('Your moment is empty — add some content', 'error'); return; }
   if (draft.audience.mode === 'selected' && !draft.audience.uids.length) { toast('Pick at least one person', 'error'); return; }
   btn.disabled = true;
+  btn.dataset.label = btn.innerHTML;
+  btn.innerHTML = `<span class="spinner"></span><span>Publishing…</span>`;
   try {
     const clean = items.map(it => ({ ...it, recording: undefined }));
     const id = await createMoment({ items: clean, audience: draft.audience, mutedReplies: !draft.allowReplies });
@@ -549,6 +546,8 @@ async function publishMoment(m) {
   } catch (e) {
     toast(e.message, 'error');
     btn.disabled = false;
+    btn.innerHTML = btn.dataset.label;
+    renderIcons(btn);
   }
 }
 
@@ -944,7 +943,9 @@ function addToHighlight(m) {
   };
 }
 
-function openHighlight(h) {
+/* full-screen highlight viewer; also used by the Highlights feed
+   (`author` supplies the real creator for other people's highlights) */
+export function openHighlight(h, author = null) {
   const root = document.createElement('div');
   root.className = 'mom-viewer';
   let i = 0;
@@ -954,7 +955,7 @@ function openHighlight(h) {
     root.innerHTML = `
       <div class="mv-head">
         <div class="mv-progress">${h.items.map((_, x) => `<span class="mv-seg ${x < i ? 'done' : ''}"><i></i></span>`).join('')}</div>
-        <div class="mv-user">${avatarHTML({ displayName: state.me.displayName, photoURL: state.me.photoURL }, 'xs')}<b>${esc(h.title)}</b><small>Highlight</small></div>
+        <div class="mv-user">${avatarHTML({ displayName: author?.displayName || h.displayName || state.me.displayName, photoURL: author?.photoURL || h.photoURL || state.me.photoURL, username: author?.username || h.username }, 'xs')}<b>${esc(h.title)}</b><small>Highlight</small></div>
         <div class="mv-actions">
           ${h.uid === state.user.uid ? `<button class="mv-btn" data-hrem title="Remove from highlight">${icon('trash-2')}</button>` : ''}
           <button class="mv-btn" data-hclose>${icon('x')}</button>

@@ -139,6 +139,7 @@ export function renderWorkspace() {
   const ws = $('#workspace');
   ws.classList.add('deco');
   if (!selected) {
+    ws.classList.remove('open');   /* mobile: back to the friends list */
     ws.innerHTML = emptyState({
       iconName: 'users', title: 'Select a friend',
       text: 'Choose a friend to see their profile, message them, or manage the friendship.',
@@ -148,8 +149,10 @@ export function renderWorkspace() {
   const f = selected;
   const online = f.online && isRecentlyActive(f) && f.settings?.showOnline !== false;
   const showLastSeen = f.settings?.showLastSeen !== false;
+  ws.classList.add('open');   /* mobile: the profile slides in like a chat */
   ws.innerHTML = `
     <div class="page-wrap scroll-y"><div class="page-narrow">
+      <div class="page-top"><button class="icon-btn back-btn" data-fs-back aria-label="Back">${icon('arrow-left')}</button></div>
       <div class="card">
         <div class="profile-hero">
           ${avatarHTML(f, '', online)}
@@ -175,6 +178,7 @@ export function renderWorkspace() {
       </div>
     </div></div>`;
   renderIcons(ws);
+  $('[data-fs-back]', ws).onclick = () => { selected = null; renderMid(); renderWorkspace(); $$('#friendsList .item').forEach(x => x.classList.remove('active')); };
 
   $('[data-msg]', ws).onclick = async () => {
     const conv = await openDm(f.uid);

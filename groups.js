@@ -233,6 +233,7 @@ export function renderWorkspace() {
   const ws = $('#workspace');
   ws.classList.add('deco');
   if (!selected) {
+    ws.classList.remove('open');   /* mobile: back to the groups list */
     ws.innerHTML = emptyState({
       iconName: 'users-round', title: 'Select a group',
       text: 'Pick a group to see details, manage members, or open the conversation.',
@@ -245,8 +246,10 @@ export function renderWorkspace() {
   const isAdminU = isOwner || (g.admins || []).includes(me);
   const members = g.members || [];
 
+  ws.classList.add('open');   /* mobile: the group detail slides in like a chat */
   ws.innerHTML = `
     <div class="page-wrap scroll-y"><div class="page-narrow">
+      <div class="page-top"><button class="icon-btn back-btn" data-gs-back aria-label="Back">${icon('arrow-left')}</button></div>
       <div class="card">
         <div class="profile-hero">
           ${avatarHTML({ displayName: g.name, photoURL: g.photoURL, username: g.name }, '')}
@@ -280,6 +283,12 @@ export function renderWorkspace() {
       </div>
     </div></div>`;
   renderIcons(ws);
+  $('[data-gs-back]', ws).onclick = () => {
+    selected = null;
+    renderMid();
+    renderWorkspace();
+    $$('#groupList .item').forEach(x => x.classList.remove('active'));
+  };
 
   const list = $('#memberList', ws);
   Promise.all(members.map(uid => import('./database.js').then(mod => mod.getUser(uid)))).then(profiles => {

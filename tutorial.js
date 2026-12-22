@@ -1,315 +1,299 @@
 /* GeeChat — tutorial.js
-   Genuine interactive, responsive in-app walkthrough shown ONLY to users
-   who haven't completed or skipped it yet. Spotlights real live UI elements
-   and advances when the user clicks the highlighted control or taps Next. */
+   First-visit INTERACTIVE walkthrough. No slideshow: coach marks point at
+   the real app and several steps only advance when the user actually does
+   the thing (open the menu, open Moments, start a moment, visit the
+   Highlights feed, search in Discover). Runs once per device
+   (localStorage), positions itself responsively on every screen size and
+   can never trap the user — Skip is always one tap away. */
 
-import { state, bus } from './store.js';
-import { saveProfile } from './database.js';
-import { $, esc, icon, renderIcons } from './ui.js';
+import { state } from './store.js';
+import { $, $$, icon, renderIcons, esc, closeModal } from './ui.js';
 
-const KEY_PREFIX = 'geechat.tutorial.seen.';
+const KEY = 'geechat.tutorial.done';
+const POLL_MS = 250;
 
-let active = false;
-let stepIdx = 0;
-let overlay = null;
-let ro = null;
-let currentTarget = null;
-let targetClickCleanup = null;
+let layer = null;
+let spot = null;
+let bubble = null;
+let stepIdx = -1;
+let pollTimer = null;
+let stepStartedAt = 0;
+let busy = false;
 
-function seenKey(uid) {
-  return `${KEY_PREFIX}${uid || 'anon'}`;
+export function tutorialSeen() {
+  try { return localStorage.getItem(KEY) === '1'; } catch { return false; }
+}
+export function markTutorialDone() {
+  try { localStorage.setItem(KEY, '1'); } catch { /* */ }
 }
 
-export function hasSeenTutorial(uid = state.user?.uid) {
-  if (!uid) return true;
-  try {
-    if (localStorage.getItem(seenKey(uid)) === '1') return true;
-  } catch { /* ignore */ }
-  if (state.me?.tutorialSeen === true) return true;
-  return false;
-}
-
-function markSeen() {
-  const uid = state.user?.uid;
-  if (!uid) return;
-  try { localStorage.setItem(seenKey(uid), '1'); } catch { /* ignore */ }
-  if (state.me) state.me.tutorialSeen = true;
-  saveProfile({ tutorialSeen: true }).catch(() => { /* best effort */ });
-}
-
-function isVisible(el) {
-  if (!el) return false;
-  const r = el.getBoundingClientRect();
-  const cs = getComputedStyle(el);
-  return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 8 && r.height > 8;
-}
-
-function pickVisible(selectors) {
-  for (const sel of selectors) {
-    const el = document.querySelector(sel);
-    if (isVisible(el)) return el;
-  }
-  return null;
-}
-
-/* Interactive steps — each points to real elements across mobile & desktop */
-const STEPS = [
-  {
-    id: 'welcome',
-    title: 'Welcome to GeeChat!',
-    text: 'Take a quick interactive tour of your space — tap the highlighted buttons or use Next to follow along.',
-    selectors: ['.home-brand', '.rail-brand'],
-    advanceOnClick: false,
-  },
-  {
-    id: 'moments',
-    title: 'Share a Moment',
-    text: 'Tap "My Moment" to share photos, videos, text, GIFs, or voice notes in any aspect ratio for 24 hours.',
-    selectors: ['[data-strip-add]', '#homeMomentsStrip', '.tab-center[data-view="moments"]'],
-    advanceOnClick: true,
-    onBefore: () => ensureHome(),
-  },
-  {
-    id: 'daily',
-    title: 'The Daily Question',
-    text: 'Answer today’s community question, like replies, and get featured on your profile.',
-    selectors: ['#homeDQ .dq-card', '#homeDQ', '.tabbar [data-view="daily"]'],
-    advanceOnClick: true,
-    onBefore: () => ensureHome(),
-  },
-  {
-    id: 'discover',
-    title: 'Discover & Find People',
-    text: 'Search people by username and join public groups right here — tap it anytime to connect.',
-    selectors: ['.tabbar [data-view="discover"]', '#railNav [data-view="discover"]'],
-    advanceOnClick: true,
-  },
-  {
-    id: 'highlights',
-    title: 'Explore Highlights',
-    text: 'Browse the best highlights from the community, follow creators, and request to chat.',
-    selectors: ['.tabbar [data-view="highlights"]', '#railNav [data-view="highlights"]'],
-    advanceOnClick: true,
-  },
-  {
-    id: 'menu',
-    title: 'Quick Navigation Menu',
-    text: 'Open the sidebar menu to jump to Friends, Groups, Notifications, Profile, or Settings anytime.',
-    selectors: ['[data-hmenu]', '#railNav'],
-    advanceOnClick: true,
-    onBefore: () => ensureHome(),
-  },
-  {
-    id: 'compose',
-    title: 'Start a Chat',
-    text: 'Tap the + button whenever you want to message a friend or start a new conversation.',
-    selectors: ['[data-hfab]', '[data-compose]', '#railNav [data-view="chats"]'],
-    advanceOnClick: false,
-    onBefore: () => ensureHome(),
-  },
-];
-
-function ensureHome() {
-  if (state.view !== 'home') bus.emit('nav:go', 'home');
-}
-
-export function maybeStart() {
-  if (active || !state.user?.uid) return;
-  if (hasSeenTutorial(state.user.uid)) return;
-  /* wait briefly for home DOM & profile snapshot to settle */
+/* called once the shell has rendered after sign-in */
+export function tutorialMaybeStart() {
+  if (tutorialSeen()) return;
   setTimeout(() => {
-    if (active || !state.user?.uid || hasSeenTutorial(state.user.uid)) return;
-    if (state.view !== 'home') return;
-    if (!$('#appShell') || $('#appShell').classList.contains('hidden')) return;
-    start();
+    if (tutorialSeen() || !state.user || !booted()) return;
+    if ($('#modalRoot')?.children.length) return;      /* never over a dialog */
+    if (document.querySelector('.mom-viewer')) return; /* never over the viewer */
+    startTutorial();
   }, 900);
 }
 
-export function start() {
-  if (active) return;
-  active = true;
-  stepIdx = 0;
+function booted() { return !!$('#appShell') && !$('#appShell').classList.contains('hidden'); }
 
-  let root = $('#tutorialRoot');
-  if (!root) {
-    root = document.createElement('div');
-    root.id = 'tutorialRoot';
-    document.body.appendChild(root);
-  }
-  root.innerHTML = `
-    <div class="tut-overlay" role="dialog" aria-modal="true" aria-label="Interactive tutorial">
-      <div class="tut-blocker tut-b-top"></div>
-      <div class="tut-blocker tut-b-left"></div>
-      <div class="tut-blocker tut-b-right"></div>
-      <div class="tut-blocker tut-b-bottom"></div>
-      <div class="tut-ring" aria-hidden="true"></div>
-      <div class="tut-card">
-        <div class="tut-head">
-          <span class="tut-step-badge" data-tut-count></span>
-          <button class="icon-btn tut-skip-x" data-tut-skip aria-label="Skip tutorial">${icon('x')}</button>
-        </div>
-        <h3 class="tut-title" data-tut-title></h3>
-        <p class="tut-text" data-tut-text></p>
-        <div class="tut-hint" data-tut-hint></div>
-        <div class="tut-foot">
-          <button class="btn btn-secondary btn-xs" data-tut-skip>Skip</button>
-          <div class="row-gap" style="gap:6px">
-            <button class="btn btn-secondary btn-xs" data-tut-prev>Back</button>
-            <button class="btn btn-primary btn-xs" data-tut-next>Next</button>
-          </div>
-        </div>
-      </div>
-    </div>`;
-  overlay = $('.tut-overlay', root);
-  renderIcons(overlay);
+/* ── step definitions ──────────────────────────────────────────────── */
+/* target: () => Element|null — always the real, live element
+   wait: () => boolean      — interactive steps advance when this turns true
+   next closes the step manually (and may clean up after itself)           */
+const STEPS = [
+  {
+    title: 'Welcome to GeeChat 👋',
+    text: 'This 60-second tour runs inside the real app — no slides. You\'ll tap actual buttons as we go, and you can skip any time.',
+    cta: 'Let\'s go',
+    skip: 'Skip tour',
+    center: true,
+  },
+  {
+    n: 2, title: 'The menu',
+    text: 'Everything lives behind the menu button — Chats, Friends, Groups, Discover, Highlights, Notifications and Settings.',
+    target: () => visible('[data-hmenu]'),
+    wait: () => !!document.querySelector('.side-drawer'),
+    hint: 'Try it — tap the menu button',
+    cta: 'Open it for me',
+    next: () => document.querySelector('[data-hmenu]')?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 3, title: 'Your sidebar',
+    text: 'Solid, blurred and closeable: tap ✕, tap the dark background or press Esc. Pick any item to jump straight to it.',
+    target: () => document.querySelector('.side-drawer'),
+    wait: () => !document.querySelector('.side-drawer'),
+    hint: 'Close it to continue — or',
+    cta: 'Close it for me',
+    next: () => document.querySelector('.side-drawer')?.querySelector('[data-side-close]')?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 4, title: 'Moments',
+    text: 'Moments are your 24-hour stories — photos, clips, GIFs and voice notes for the audience you choose.',
+    target: () => visible('.tabbar .tab-center') || visible('[data-hmoments]'),
+    wait: () => state.view === 'moments',
+    hint: 'Try it — open Moments',
+    cta: 'Open it for me',
+    next: () => (visible('.tabbar .tab-center') || visible('[data-hmoments]'))?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 5, title: 'Create a moment',
+    text: 'From the Moments screen, “New” opens the composer.',
+    target: () => visible('[data-moment-new]'),
+    wait: () => !!document.querySelector('.mom-composer'),
+    hint: 'Try it — tap New',
+    cta: 'Open it for me',
+    next: () => visible('[data-moment-new]')?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 6, title: 'Uploads you can see',
+    text: 'Pick photos, video, text, GIF or voice. Every upload shows a live progress card, the Publish button waits while files transfer, and you decide who can see each moment.',
+    target: () => document.querySelector('.mom-composer'),
+    wait: () => !document.querySelector('.mom-composer'),
+    hint: 'Add something or close the composer to continue — or',
+    cta: 'Continue',
+    next: () => { closeModal(); },
+    maxWaitMs: 120000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 7, title: 'The Highlights feed',
+    text: 'The best highlights from people on GeeChat, in one feed. Follow people — or request to chat with them — right from their highlight.',
+    target: () => visible('[data-view="highlights"]'),
+    wait: () => state.view === 'highlights',
+    hint: 'Try it — open Highlights',
+    cta: 'Open it for me',
+    next: () => visible('[data-view="highlights"]')?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 8, title: 'Follow & request to chat',
+    text: state.view === 'highlights'
+      ? 'Each highlight shows its author. “Request to chat” sends a real chat request (or opens the DM if you\'re already friends), and “Follow” notifies them that you follow their highlights.'
+      : 'On any highlight in the feed: “Request to chat” sends a real chat request (or opens the DM if you\'re already friends), and “Follow” notifies them that you follow their highlights.',
+    target: () => visible('.hl-card'),
+    cta: 'Got it',
+    skip: 'Skip tour',
+  },
+  {
+    n: 9, title: 'Find people',
+    text: 'Discover is where you meet new people — search any @username or browse public groups.',
+    target: () => visible('[data-view="discover"]'),
+    wait: () => state.view === 'discover',
+    hint: 'Try it — open Discover',
+    cta: 'Open it for me',
+    next: () => visible('[data-view="discover"]')?.click(),
+    maxWaitMs: 45000,
+    skip: 'Skip tour',
+  },
+  {
+    n: 10, title: 'Search by username',
+    text: 'Type a friend\'s exact @username here, or scroll the public groups below. From a profile you can add a friend, message or report.',
+    target: () => visible('#discSearch') || visible('[data-duser]'),
+    cta: 'Got it',
+    skip: 'Skip tour',
+  },
+  {
+    title: 'You\'re all set 🎉',
+    text: 'That\'s the heart of GeeChat: chat, moments, the Daily Question and highlights. Have fun — and install the app from the floating button for the full experience.',
+    cta: 'Finish tour',
+    center: true,
+  },
+];
 
-  $$('[data-tut-skip]', overlay).forEach(b => b.onclick = finish);
-  $('[data-tut-prev]', overlay).onclick = () => { if (stepIdx > 0) { stepIdx--; showStep(); } };
-  $('[data-tut-next]', overlay).onclick = () => {
-    if (stepIdx < STEPS.length - 1) { stepIdx++; showStep(); }
-    else finish();
-  };
-
-  window.addEventListener('resize', positionActive, { passive: true });
-  window.addEventListener('scroll', positionActive, true);
-  window.addEventListener('keydown', onKey);
-  if (typeof ResizeObserver !== 'undefined') {
-    ro = new ResizeObserver(positionActive);
-    ro.observe(document.body);
-  }
-
-  showStep();
-}
-
-function onKey(e) {
-  if (!active) return;
-  if (e.key === 'Escape') finish();
-  else if (e.key === 'ArrowRight') $('[data-tut-next]', overlay)?.click();
-  else if (e.key === 'ArrowLeft') $('[data-tut-prev]', overlay)?.click();
-}
-
-function clearTargetBinding() {
-  if (targetClickCleanup) { try { targetClickCleanup(); } catch { /* */ } targetClickCleanup = null; }
-  currentTarget = null;
-}
-
-function showStep() {
-  if (!active || !overlay) return;
-  clearTargetBinding();
-  const step = STEPS[stepIdx];
-  step.onBefore?.();
-
-  $('[data-tut-count]', overlay).textContent = `Step ${stepIdx + 1} of ${STEPS.length}`;
-  $('[data-tut-title]', overlay).textContent = step.title;
-  $('[data-tut-text]', overlay).textContent = step.text;
-  const hint = $('[data-tut-hint]', overlay);
-  hint.textContent = step.advanceOnClick ? 'Tip: You can tap the highlighted item directly or press Next.' : '';
-  hint.hidden = !step.advanceOnClick;
-
-  $('[data-tut-prev]', overlay).disabled = stepIdx === 0;
-  $('[data-tut-next]', overlay).textContent = stepIdx === STEPS.length - 1 ? 'Done' : 'Next';
-
-  requestAnimationFrame(() => {
-    const el = pickVisible(step.selectors);
-    if (el) {
-      try { el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' }); } catch { /* */ }
-    }
-    currentTarget = el;
-    if (el && step.advanceOnClick) {
-      const onTap = () => {
-        if (!active) return;
-        setTimeout(() => {
-          if (!active) return;
-          if (stepIdx < STEPS.length - 1) { stepIdx++; showStep(); }
-          else finish();
-        }, 280);
-      };
-      el.addEventListener('click', onTap, { once: true, capture: true });
-      targetClickCleanup = () => el.removeEventListener('click', onTap, { capture: true });
-    }
-    setTimeout(positionActive, 80);
-  });
-}
-
-function positionActive() {
-  if (!active || !overlay) return;
-  const ring = $('.tut-ring', overlay);
-  const card = $('.tut-card', overlay);
-  const bTop = $('.tut-b-top', overlay);
-  const bLeft = $('.tut-b-left', overlay);
-  const bRight = $('.tut-b-right', overlay);
-  const bBottom = $('.tut-b-bottom', overlay);
-
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const step = STEPS[stepIdx];
-  const el = currentTarget && isVisible(currentTarget) ? currentTarget : pickVisible(step.selectors);
-  currentTarget = el;
-
-  if (!el) {
-    ring.style.display = 'none';
-    bTop.style.cssText = 'top:0;left:0;right:0;bottom:0;';
-    bLeft.style.cssText = 'display:none;';
-    bRight.style.cssText = 'display:none;';
-    bBottom.style.cssText = 'display:none;';
-    card.style.left = `${Math.max(12, (vw - card.offsetWidth) / 2)}px`;
-    card.style.top = `${Math.max(16, (vh - card.offsetHeight) / 2)}px`;
-    return;
-  }
-
+/* ── engine ─────────────────────────────────────────────────────────── */
+function visible(sel) {
+  const el = typeof sel === 'string' ? document.querySelector(sel) : sel;
+  if (!el) return null;
   const r = el.getBoundingClientRect();
-  const pad = 6;
-  const top = Math.max(0, r.top - pad);
-  const left = Math.max(0, r.left - pad);
-  const right = Math.min(vw, r.right + pad);
-  const bottom = Math.min(vh, r.bottom + pad);
-  const w = Math.max(0, right - left);
-  const h = Math.max(0, bottom - top);
-
-  ring.style.display = 'block';
-  ring.style.top = `${top}px`;
-  ring.style.left = `${left}px`;
-  ring.style.width = `${w}px`;
-  ring.style.height = `${h}px`;
-
-  /* 4 surrounding dimmers let clicks pass straight through the spotlight hole */
-  bTop.style.cssText = `display:block;top:0;left:0;width:100%;height:${top}px;`;
-  bBottom.style.cssText = `display:block;top:${bottom}px;left:0;width:100%;height:${Math.max(0, vh - bottom)}px;`;
-  bLeft.style.cssText = `display:block;top:${top}px;left:0;width:${left}px;height:${h}px;`;
-  bRight.style.cssText = `display:block;top:${top}px;left:${right}px;width:${Math.max(0, vw - right)}px;height:${h}px;`;
-
-  /* position card cleanly inside viewport without covering the target */
-  const cw = Math.min(340, vw - 24);
-  card.style.width = `${cw}px`;
-  const ch = card.offsetHeight || 190;
-  const spaceBelow = vh - bottom;
-  const spaceAbove = top;
-  let cy;
-  if (spaceBelow >= ch + 18) cy = bottom + 12;
-  else if (spaceAbove >= ch + 18) cy = top - ch - 12;
-  else cy = Math.max(12, Math.min(vh - ch - 12, vh / 2 - ch / 2));
-
-  let cx = left + w / 2 - cw / 2;
-  cx = Math.max(12, Math.min(vw - cw - 12, cx));
-  card.style.left = `${cx}px`;
-  card.style.top = `${cy}px`;
+  return (r.width > 0 && r.height > 0) ? el : null;
 }
 
-export function stop() {
-  active = false;
-  clearTargetBinding();
-  window.removeEventListener('resize', positionActive);
-  window.removeEventListener('scroll', positionActive, true);
-  window.removeEventListener('keydown', onKey);
-  ro?.disconnect();
-  ro = null;
-  const root = $('#tutorialRoot');
-  if (root) root.innerHTML = '';
-  overlay = null;
+export function startTutorial() {
+  if (busy) return;
+  cleanup();
+  busy = true;
+  layer = document.createElement('div');
+  layer.className = 'tut-layer';
+  layer.innerHTML = `
+    <div class="tut-spot"></div>
+    <div class="tut-bubble" role="dialog" aria-label="GeeChat tour"></div>`;
+  document.body.appendChild(layer);
+  spot = $('.tut-spot', layer);
+  bubble = $('.tut-bubble', layer);
+  renderIcons(layer);
+  stepIdx = -1;
+  nextStep();
+}
+
+function nextStep() {
+  stepIdx++;
+  if (stepIdx >= STEPS.length) return finish();
+  stepStartedAt = Date.now();
+  paintStep();
+  clearInterval(pollTimer);
+  pollTimer = setInterval(poll, POLL_MS);
+  poll();
+}
+
+function current() { return STEPS[stepIdx]; }
+
+function paintStep() {
+  const s = current();
+  bubble.innerHTML = `
+    ${s.n ? `<div class="tut-step-n">STEP ${s.n} / ${STEPS.length - 1}</div>` : ''}
+    <h3>${esc(s.title)}</h3>
+    <p>${esc(s.text)}</p>
+    ${s.hint ? `<div class="tut-wait">${icon('pointer')}<span>${esc(s.hint)}</span></div>` : ''}
+    <div class="tut-progress">${STEPS.map((_, i) => `<i class="${i <= stepIdx ? 'on' : ''}"></i>`).join('')}</div>
+    <div class="tut-foot">
+      ${s.skip ? `<button class="tut-skip" data-tut-skip>${esc(s.skip)}</button>` : ''}
+      <button class="btn btn-primary btn-sm" data-tut-next>${esc(s.cta || 'Next')}</button>
+    </div>`;
+  renderIcons(bubble);
+  $('[data-tut-skip]', bubble).onclick = () => finish();
+  $('[data-tut-next]', bubble).onclick = () => {
+    try { s.next?.(); } catch { /* keep going regardless */ }
+    if (!s.wait) advance();
+  };
+  position();
+}
+
+function poll() {
+  const s = current();
+  if (!s) return;
+  /* signed out mid-tour → stop cleanly (the tour may run again later) */
+  if (!state.user || !booted()) { cleanup(false); return; }
+
+  position();
+  if (s.wait && s.wait()) { advance(); return; }
+
+  /* never trap the user: if an interactive target never appears, move on */
+  if (s.wait && s.maxWaitMs && (Date.now() - stepStartedAt) > s.maxWaitMs) {
+    advance();
+  }
+}
+
+function advance() {
+  clearInterval(pollTimer);
+  /* interactive steps that were force-skipped may leave state behind */
+  const s = current();
+  if (s && s.title === 'Your sidebar') document.querySelector('.side-drawer')?.querySelector('[data-side-close]')?.click();
+  if (s && s.title === 'Uploads you can see') closeModal();
+  setTimeout(nextStep, 60);
 }
 
 function finish() {
-  markSeen();
-  stop();
-  ensureHome();
+  markTutorialDone();
+  cleanup();
 }
+
+function cleanup(markDone = false) {
+  clearInterval(pollTimer);
+  pollTimer = null;
+  busy = false;
+  layer?.remove();
+  layer = spot = bubble = null;
+  if (markDone) markTutorialDone();
+}
+
+function position() {
+  if (!layer || !bubble) return;
+  const s = current();
+  const t = s?.target?.() || null;
+
+  if (t) {
+    const r = t.getBoundingClientRect();
+    const pad = 7;
+    spot.style.display = 'block';
+    spot.style.top = `${Math.max(0, r.top - pad)}px`;
+    spot.style.left = `${Math.max(0, r.left - pad)}px`;
+    spot.style.width = `${r.width + pad * 2}px`;
+    spot.style.height = `${r.height + pad * 2}px`;
+    spot.style.borderRadius = `${Math.min(22, r.height / 2 + pad)}px`;
+    /* scroll the target into view (gently) */
+    const vr = t.getBoundingClientRect();
+    if (vr.top < 70 || vr.bottom > innerHeight - 90) {
+      t.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    placeBubbleNear(r);
+  } else {
+    spot.style.display = 'none';
+    /* centered card */
+    bubble.style.left = '50%';
+    bubble.style.top = '50%';
+    bubble.style.transform = 'translate(-50%, -50%)';
+  }
+}
+
+function placeBubbleNear(r) {
+  bubble.style.transform = 'none';
+  const bw = Math.min(370, innerWidth - 28);
+  const bh = bubble.offsetHeight || 190;
+  const margin = 14;
+  let left = Math.min(Math.max(margin, r.left), innerWidth - bw - margin);
+  let top = r.bottom + 12;
+  if (top + bh > innerHeight - (innerWidth <= 940 ? 84 : 16)) {
+    top = r.top - bh - 12;
+  }
+  if (top < 10) top = Math.max(10, (innerHeight - bh) / 2);
+  bubble.style.left = `${left}px`;
+  bubble.style.top = `${top}px`;
+  bubble.style.maxWidth = `${bw}px`;
+}
+
+/* keep the spotlight glued to the real element on resize/scroll */
+addEventListener('resize', () => { if (layer) position(); }, { passive: true });
+addEventListener('scroll', () => { if (layer) position(); }, { capture: true, passive: true });
