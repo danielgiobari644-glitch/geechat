@@ -11,7 +11,7 @@ import {
 } from './firebase.js';
 import {
   ensureUserDoc, watchMe, watchSettings, saveSettings, watchBlocks,
-  watchFriends, watchIncomingRequests, watchOutgoingRequests,
+  watchFriends, watchMyFollows, watchIncomingRequests, watchOutgoingRequests,
   watchMyDms, watchMyGroups, watchGroupInvitations, watchNotifications,
   startPresence, stopPresence, isRecentlyActive, getUser, getUserByUsername, openDm,
 } from './database.js';
@@ -27,19 +27,19 @@ import * as homeView from './home.js';
 import * as dailyView from './daily.js';
 import * as momentsView from './moments.js';
 import * as highlightsView from './highlights.js';
-import { initPWA } from './pwa.js';
+import * as tutorial from './tutorial.js';
+import { initPWA, initFloatingInstall } from './pwa.js';
 import { composeDialog } from './compose.js';
 import { playChime } from './notifications.js';
 import { requestToJoinGroup, joinPublicGroup } from './database.js';
 import { initKlipy } from './klipy.js';
-import { tutorialMaybeStart } from './tutorial.js';
 import {
   $, $$, esc, icon, renderIcons, paintLogos, avatarHTML, toast, listTime,
   emptyState, skeletonList, openModal, closeModal, contextMenu,
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '3.2.0';
+const VERSION = '3.1.1';
 
 /* Stale-bundle guard. Two independent freshness probes:
    1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
@@ -149,11 +149,14 @@ onAuthStateChanged(auth, async user => {
     teardownListeners();
     chat.teardownChat();
     teardownAppWatchers();
+    tutorial.stop();
+    highlightsView.teardown();
+    homeView.closeDrawer();
     $('#appShell').classList.add('hidden');
     $('#authScreen').classList.remove('hidden');
-    import('./ads.js').then(m => m.onShellHidden()).catch(() => { });  /* disarm sponsored space */
     paintLogos($('#authScreen'));
     renderIcons($('#authScreen'));
+    initFloatingInstall();
   }
 });
 
@@ -170,7 +173,7 @@ const appUnsubs = [];
 function teardownAppWatchers() {
   appUnsubs.forEach(fn => { try { fn(); } catch { /* */ } });
   appUnsubs.length = 0;
-  state.friends = []; state.groups = []; state.convList = [];
+  state.friends = []; state.following = []; state.groups = []; state.convList = [];
   state.notifs = []; state.friendRequests = []; state.outgoingRequests = [];
   state.groupInvites = []; state.blocked = [];
   usersCache.clear();
@@ -183,7 +186,10 @@ async function startApp() {
   /* profile + settings watchers */
   appUnsubs.push(watchMe(state.user.uid, me => {
     state.me = me;
-    if (me) usersCache.set(me.uid, { ...me, photoURL: me.photoURL || '' });
+    if (me) {
+      usersCache.set(me.uid, { ...me, photoURL: me.photoURL || '' });
+      if (booted) tutorial.maybeStart();
+    }
     if (state.view === 'profile' || state.view === 'settings') renderCurrent();
     updateHeaderBits();
   }));
@@ -203,6 +209,10 @@ async function startApp() {
     friends.forEach(f => usersCache.set(f.uid, f));
     renderCurrent();
     updateBadges();
+  }));
+  appUnsubs.push(watchMyFollows(list => {
+    state.following = list;
+    if (state.view === 'highlights') highlightsView.paint();
   }));
   appUnsubs.push(watchIncomingRequests(reqs => {
     state.friendRequests = reqs;
@@ -266,15 +276,44 @@ async function startApp() {
   /* show shell */
   $('#authScreen').classList.add('hidden');
   $('#appShell').classList.remove('hidden');
-  import('./ads.js').then(m => m.syncAds()).catch(() => { });  /* dedicated sponsored space */
   booted = true;
   state.view = 'home';
   renderAll();
   paintLogos(document);
   renderIcons(document);
+  initFloatingInstall();
+  initAdSpace();
 
-  /* first visit on this device → the interactive walkthrough */
-  tutorialMaybeStart();
+  /* launch interactive walkthrough ONLY for users who haven't seen it */
+  tutorial.maybeStart();
+}
+
+let adSpaceBound = false;
+function initAdSpace() {
+  const space = $('#adSpace');
+  if (!space) return;
+  if (!adSpaceBound) {
+    adSpaceBound = true;
+    const toggle = $('#adSpaceToggle');
+    const saved = (() => { try { return localStorage.getItem('geechat.adCollapsed') === '1'; } catch { return false; } })();
+    const applyCollapsed = on => {
+      space.classList.toggle('collapsed', on);
+      document.body.classList.toggle('ad-collapsed', on);
+      toggle?.setAttribute('aria-expanded', on ? 'false' : 'true');
+      toggle?.setAttribute('aria-label', on ? 'Show sponsored space' : 'Minimize sponsored space');
+      if (!on) requestAnimationFrame(() => window.__geechatInitAd?.());
+    };
+    applyCollapsed(saved);
+    toggle?.addEventListener('click', () => {
+      const next = !space.classList.contains('collapsed');
+      try { localStorage.setItem('geechat.adCollapsed', next ? '1' : '0'); } catch { /* */ }
+      applyCollapsed(next);
+    });
+    window.addEventListener('resize', () => {
+      if (!space.classList.contains('collapsed')) window.__geechatInitAd?.();
+    }, { passive: true });
+  }
+  requestAnimationFrame(() => window.__geechatInitAd?.());
 }
 
 /* ═══════════ CONVERSATION LIST ═══════════ */
@@ -526,24 +565,26 @@ function renderDiscoverWorkspace() {
   const ws = $('#workspace');
   ws.classList.add('deco');
   if (!discoverSel) {
-    ws.classList.remove('open');   /* mobile: back to the discover list */
+    ws.classList.remove('open');
     ws.innerHTML = emptyState({
       iconName: 'compass', title: 'Find people and communities',
       text: 'Search a username to find people, or explore public groups you can join.',
     });
+    renderIcons(ws);
     return;
   }
-  const d = discoverSel;
-  /* mobile: the detail pane slides in over the list (same as chats) */
   ws.classList.add('open');
-  const backRow = `<div class="page-top"><button class="icon-btn back-btn" data-d-back aria-label="Back">${icon('arrow-left')}</button></div>`;
+  const d = discoverSel;
   if (d.kind === 'user') {
     const u = d.data;
     const isFriend = state.friends.some(f => f.uid === u.uid);
     const pendingSent = (state.outgoingRequests || []).some(r => r.to === u.uid);
     ws.innerHTML = `
+      <div class="chat-head disc-head">
+        <button class="icon-btn back-btn" data-disc-back aria-label="Back to Discover">${icon('arrow-left')}</button>
+        <div class="chat-head-info"><div class="chat-head-name ellipsis">${esc(u.displayName)}</div><div class="chat-head-sub">@${esc(u.username)}</div></div>
+      </div>
       <div class="page-wrap scroll-y"><div class="page-narrow">
-        ${backRow}
         <div class="card">
           <div class="profile-hero">
             ${avatarHTML(u, '', u.online && isRecentlyActive(u) && u.settings?.showOnline !== false)}
@@ -565,7 +606,10 @@ function renderDiscoverWorkspace() {
         </div>
       </div></div>`;
     renderIcons(ws);
-    $('[data-d-back]', ws).onclick = () => { discoverSel = null; renderDiscoverWorkspace(); };
+    $('[data-disc-back]', ws)?.addEventListener('click', () => {
+      discoverSel = null;
+      renderDiscoverWorkspace();
+    });
     $('[data-d-msg]', ws)?.addEventListener('click', async () => {
       try {
         const conv = await openDm(u.uid);
@@ -588,8 +632,11 @@ function renderDiscoverWorkspace() {
   } else {
     const g = d.data;
     ws.innerHTML = `
+      <div class="chat-head disc-head">
+        <button class="icon-btn back-btn" data-disc-back aria-label="Back to Discover">${icon('arrow-left')}</button>
+        <div class="chat-head-info"><div class="chat-head-name ellipsis">${esc(g.name)}</div><div class="chat-head-sub">Public group</div></div>
+      </div>
       <div class="page-wrap scroll-y"><div class="page-narrow">
-        ${backRow}
         <div class="card">
           <div class="profile-hero">
             ${avatarHTML({ displayName: g.name, photoURL: g.photoURL, username: g.name }, '')}
@@ -605,7 +652,10 @@ function renderDiscoverWorkspace() {
         </div>
       </div></div>`;
     renderIcons(ws);
-    $('[data-d-back]', ws).onclick = () => { discoverSel = null; renderDiscoverWorkspace(); };
+    $('[data-disc-back]', ws)?.addEventListener('click', () => {
+      discoverSel = null;
+      renderDiscoverWorkspace();
+    });
     $('[data-d-join]', ws).onclick = async () => {
       try {
         if (g.joinApproval) {
@@ -660,8 +710,7 @@ function renderWorkspace() {
       break;
     case 'home':
     case 'daily':
-    case 'moments':
-    case 'highlights': {
+    case 'moments': {
       const ws = $('#workspace');
       ws.classList.add('deco');
       ws.innerHTML = state.view === 'daily'
@@ -677,22 +726,17 @@ function renderWorkspace() {
                <p>Share photos, clips, GIFs and voice notes that vanish after 24 hours — pick your audience before publishing.</p>
                <button class="btn btn-primary btn-sm" data-es-action="newmoment">Create a moment</button>
              </div>`
-          : state.view === 'highlights'
-            ? `<div class="empty-state" style="height:100%">
-                 <div class="es-ico">${icon('star')}</div>
-                 <h3>Highlights</h3>
-                 <p>The best highlights from people on GeeChat live in the panel — follow people or request to chat from there.</p>
-               </div>`
-            : `<div class="empty-state" style="height:100%">
-                 <span class="logo-mark lg" data-logo></span>
-                 <h3 style="margin-top:12px">Your GeeChat home</h3>
-                 <p>Moments, The Daily Question and your chats live in the panel — pick a chat to open it here.</p>
-               </div>`;
+          : `<div class="empty-state" style="height:100%">
+               <span class="logo-mark lg" data-logo></span>
+               <h3 style="margin-top:12px">Your GeeChat home</h3>
+               <p>Moments, The Daily Question and your chats live in the panel — pick a chat to open it here.</p>
+             </div>`;
       renderIcons(ws);
       paintLogos(ws);
       $('[data-es-action="newmoment"]', ws)?.addEventListener('click', () => import('./moments.js').then(m => m.render && document.querySelector('[data-moment-new]')?.click()));
       break;
     }
+    case 'highlights': break;
     case 'friends': friendsView.renderWorkspace(); break;
     case 'groups': groupsView.renderWorkspace(); break;
     case 'discover': renderDiscoverWorkspace(); break;
@@ -708,6 +752,8 @@ function renderCurrent() {
     if (state.view === 'chats') {
       renderMid();
       if (!state.activeConv) renderWorkspace();
+    } else if (state.view === 'highlights') {
+      highlightsView.paint();
     } else if (state.view === 'profile' || state.view === 'settings') {
       renderMid();
     } else {
@@ -730,10 +776,17 @@ function go(view) {
   state.view = view;
   $$('#railNav .rail-btn, .tabbar .rail-btn, .tabbar .tab-center').forEach(b =>
     b.classList.toggle('active', b.dataset.view === view || (view === 'chats' && b.dataset.view === 'home')));
-  if (view !== 'chats') {
+  if (view !== 'chats' && view !== 'discover') {
     $('#workspace').classList.remove('open');
+  }
+  if (view !== 'chats') {
     chat.teardownChat();
     state.activeConv = null;
+  }
+  if (view === 'discover') {
+    renderDiscoverMid();
+    renderDiscoverWorkspace();
+    return;
   }
   renderMid();
   if (view === 'chats') renderWorkspace();
@@ -743,12 +796,13 @@ function go(view) {
   if (view === 'profile') profileView.render();
   if (view === 'settings') settingsView.render();
   if (view === 'admin') adminView.render();
-  if (view === 'discover') renderDiscoverMid();
 }
 bus.on('nav:go', view => go(view));
+bus.on('pwa:banner', () => { if (state.view === 'home') homeView.render(); });
 
-/* deep links from notifications: daily:<qid> · moment:<id> */
+/* deep links from notifications: daily:<qid> · moment:<id> · highlights */
 bus.on('nav:link', link => {
+  if (link === 'highlights') { go('highlights'); return; }
   if (link.startsWith('daily:')) { go('daily'); return; }
   if (link.startsWith('moment:')) {
     go('moments');
@@ -768,6 +822,9 @@ function bindRail() {
     saveSettings({ theme: next }).catch(() => {});
     toast(next === 'auto' ? 'Theme: automatic (day light / night dark)' : `Theme: ${next}`, 'info', 1800);
   };
+  $('#installBtn')?.addEventListener('click', () => {
+    import('./pwa.js').then(m => m.installNow());
+  });
 
   /* mobile bottom bar — the reference layout: Chats · Explore · ⦿ Moments ·
      The Daily Question · Highlights */
@@ -818,8 +875,11 @@ function updateBadges() {
 }
 
 function updateHeaderBits() {
-  /* the floating install button is owned by pwa.js */
-  import('./pwa.js').then(m => m.syncInstallUi?.()).catch(() => { });
+  /* rail install visibility (owned by pwa.js) */
+  import('./pwa.js').then(m => {
+    const st = m.installStatus();
+    $('#installBtn')?.classList.toggle('hidden', st.installed);
+  }).catch(() => { });
 }
 
 /* ═══════════ GLOBAL EVENTS ═══════════ */
@@ -923,5 +983,6 @@ async function leaveGroupFlow(group) {
 applyTheme(themePref());
 paintLogos(document);
 renderIcons(document);
-initPWA();          /* floating install button lives on the signup screen too */
+initPWA();
+initFloatingInstall();
 initAuthScreen();

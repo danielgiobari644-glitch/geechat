@@ -10,7 +10,7 @@
      a stale module next to fresh ones: mixed bundles break Firestore paths
    - everything else (data APIs, media CDN, fonts): network only  */
 
-const VERSION = 'geechat-v3.2.0';
+const VERSION = 'geechat-v3.1.1';
 const SHELL = [
   './',
   './index.html',
@@ -21,9 +21,9 @@ const SHELL = [
   './auth.js', './database.js', './chat.js', './media.js', './klipy.js',
   './groups.js', './friends.js', './notifications.js',
   './polls.js', './quizzes.js', './profile.js', './settings.js',
-  './admin.js',
-  './social.js', './daily.js', './moments.js', './highlights.js', './home.js',
-  './pwa.js', './tutorial.js', './ads.js',
+  './admin-config.js', './admin.js',
+  './social.js', './daily.js', './moments.js', './highlights.js',
+  './home.js', './pwa.js', './tutorial.js',
   './share.js', './compose.js',
   './icon-192.png', './icon-512.png', './icon-maskable-512.png',
   './favicon.png', './apple-touch-icon.png',
