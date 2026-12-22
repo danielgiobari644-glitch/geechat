@@ -647,18 +647,24 @@ export function watchPoll(pollId, cb) {
 export async function votePoll(poll, optionIds) {
   const uid = state.user.uid;
   if (poll.closed || (poll.expiresAt && Date.now() > poll.expiresAt)) throw new Error('This poll has ended.');
-  const compute = (votes) => {
-    votes = { ...(votes || {}) };
+  /* my next choice from this poll's current votes: array of option ids, or
+     null when the vote is being removed entirely */
+  const myNext = (votes) => {
+    const prev = votes?.[uid] || [];
     if (poll.multiple) {
-      const prev = votes[uid] || [];
       const next = prev.includes(optionIds[0]) ? prev.filter(x => x !== optionIds[0]) : [...prev, optionIds[0]];
-      if (next.length) votes[uid] = next; else delete votes[uid];
-    } else {
-      const prev = votes[uid] || [];
-      if (prev.length === 1 && prev[0] === optionIds[0]) delete votes[uid];
-      else votes[uid] = [optionIds[0]];
+      return next.length ? next : null;
     }
-    return votes;
+    if (prev.length === 1 && prev[0] === optionIds[0]) return null;
+    return [optionIds[0]];
+  };
+  /* write ONLY the caller's own vote field (`votes.{uid}`): the rules allow
+     nothing else, and a whole-map write would clobber concurrent voters */
+  const writeMyVote = (writer, prevVotes) => {
+    const next = myNext(prevVotes);
+    return next
+      ? writer.update({ [`votes.${uid}`]: next })
+      : writer.update({ [`votes.${uid}`]: deleteField() });
   };
   await runTxOrFallback(
     async tx => {
@@ -666,12 +672,12 @@ export async function votePoll(poll, optionIds) {
       const snap = await tx.get(ref);
       if (!snap.exists()) throw new Error('Poll not found.');
       if (snap.data().closed || (snap.data().expiresAt && Date.now() > snap.data().expiresAt)) throw new Error('This poll has ended.');
-      tx.update(ref, { votes: compute(snap.data().votes) });
+      writeMyVote({ update: patch => tx.update(ref, patch) }, snap.data().votes);
     },
     async () => {
       const snap = await getDoc(doc(db, 'polls', poll.id));
       if (!snap.exists()) throw new Error('Poll not found.');
-      await updateDoc(doc(db, 'polls', poll.id), { votes: compute(snap.data().votes) });
+      writeMyVote({ update: patch => updateDoc(doc(db, 'polls', poll.id), patch) }, snap.data().votes);
     }
   );
 }

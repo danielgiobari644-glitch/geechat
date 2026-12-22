@@ -59,5 +59,8 @@
       "enabled": true,
       "port": 4040
     }
+  },
+  "functions": {
+    "source": "functions"
   }
 }

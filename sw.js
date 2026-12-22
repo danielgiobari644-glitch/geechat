@@ -10,7 +10,7 @@
      a stale module next to fresh ones: mixed bundles break Firestore paths
    - everything else (data APIs, media CDN, fonts): network only  */
 
-const VERSION = 'geechat-v2.0.7';
+const VERSION = 'geechat-v2.0.8';
 const SHELL = [
   './',
   './index.html',

@@ -636,6 +636,33 @@ a { color: var(--primary); }
 .quiz-done-tag { display: inline-flex; align-items: center; gap: 6px; color: var(--primary); font-weight: 600; font-size: 13px; }
 .quiz-done-tag svg { width: 15px; height: 15px; }
 
+/* ── poll/quiz legibility: opaque card surface inside ANY bubble ──────
+   Outgoing bubbles paint a green gradient with white ink — widgets that
+   inherit it end up with pale-on-green text. Cards carry their own
+   surface + ink so both themes keep proper contrast in and out bubbles. */
+.poll-card, .quiz-card {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+}
+.poll-card .poll-q, .quiz-card .quiz-title { color: var(--text); }
+.poll-card .poll-foot, .quiz-card .quiz-desc, .quiz-card .quiz-meta {
+  color: var(--text-2);
+  /* secondary ink kept ≥4.5:1 against --surface in both themes */
+  color: color-mix(in srgb, var(--text) 74%, var(--surface));
+}
+.poll-opt {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+.poll-opt .opt-label { color: var(--text); font-weight: 600; }
+.poll-opt .radio { border-color: var(--text-2); }
+.poll-opt .opt-pct { color: var(--primary); }
+.quiz-card .quiz-cta { box-shadow: none; }
+
 /* system message */
 .sys-msg { align-self: center; text-align: center; font-size: 12.5px; color: var(--text-2); background: var(--glass-strong); border: 1px solid var(--border); padding: 5px 14px; border-radius: 99px; margin: 8px 0; max-width: 90%; }
 

@@ -99,11 +99,16 @@ function render(el, poll) {
   const me = state.user.uid;
   const myVotes = poll.votes?.[me] || [];
   const ended = poll.closed || (poll.expiresAt && Date.now() > poll.expiresAt);
-  const counts = poll.options.map(o => (poll.votes ? Object.values(poll.votes).filter(v => v.includes(o.id)).length : 0));
+  /* legacy poll docs predate the {id, text} schema and store plain strings —
+     normalize every shape into {id, text} with stable index-derived ids */
+  const opts = poll.options.map((o, i) => typeof o === 'string'
+    ? { id: 'o' + i, text: o }
+    : { id: o.id || ('o' + i), text: o.text || '' });
+  const counts = opts.map(opt => (poll.votes ? Object.values(poll.votes).filter(v => v.includes(opt.id)).length : 0));
   const total = counts.reduce((a, b) => a + b, 0) || 0;
   const maxCount = Math.max(...counts, 1);
 
-  const optsHtml = poll.options.map((o, i) => {
+  const optsHtml = opts.map((o, i) => {
     const n = counts[i];
     const pct = total ? Math.round((n / total) * 100) : 0;
     const voted = myVotes.includes(o.id);

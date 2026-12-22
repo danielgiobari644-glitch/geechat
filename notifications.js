@@ -266,10 +266,16 @@ function ringChime() {
 }
 export function playChime(kind = 'message') {
   if (state.settings?.notif && state.settings.notif.sound === false) return;
-  if (!gestured) { queuedChimes = Math.min(queuedChimes + 1, 3); return; }
+  /* never create/resume the context outside the gesture handler — Chrome
+     blocks it and logs an autoplay warning; queue for the next gesture */
+  if (!gestured || !audioCtx) { queuedChimes = Math.min(queuedChimes + 1, 3); return; }
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') { audioCtx.resume?.().catch(() => { }); }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume?.()
+        .then(() => ringChime())
+        .catch(() => { queuedChimes = Math.min(queuedChimes + 1, 3); });
+      return;
+    }
     ringChime();
   } catch { /* autoplay policies */ }
 }
