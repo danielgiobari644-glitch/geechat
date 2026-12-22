@@ -333,7 +333,9 @@ export function renderWorkspace() {
 export function refreshSelected() {
   selected = state.groups.find(g => g.id === selected?.id) || null;
   renderMid();
-  renderWorkspace();
+  /* the groups watcher fires on every snapshot — never let it stomp an
+     open conversation rendered into the workspace */
+  if (state.view === 'groups') renderWorkspace();
 }
 
 async function editGroupDialog(g) {

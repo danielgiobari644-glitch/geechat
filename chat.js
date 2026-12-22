@@ -20,8 +20,8 @@ import {
 } from './media.js';
 import { openMediaPicker } from './klipy.js';
 import { openGamePanel } from './gameshare.js';
-import { openQuizRunner, createDialog as createQuizDialog } from './quizzes.js';
-import { createDialog as createPollDialog } from './polls.js';
+import { openQuizRunner, createDialog as createQuizDialog, hydrate as hydrateQuiz } from './quizzes.js';
+import { createDialog as createPollDialog, hydrate as hydratePoll } from './polls.js';
 import {
   $, $$, esc, icon, renderIcons, avatarHTML, fmtTime, fmtBytes, fmtClock,
   listTime, dayLabel, lastSeenLabel, toast, openModal,
@@ -523,8 +523,8 @@ function bindMessageEvents(slot) {
     row.addEventListener('touchend', () => clearTimeout(pressTimer), { passive: true });
   });
 
-  $$('[data-poll-card]', slot).forEach(el => window.polls?.hydrate(el, el.dataset.pollCard, el.dataset.pollText));
-  $$('[data-quiz-card]', slot).forEach(el => window.quizzes?.hydrate(el, el.dataset.quizCard, el.dataset.quizFallback));
+  $$('[data-poll-card]', slot).forEach(el => hydratePoll(el, el.dataset.pollCard, el.dataset.pollText));
+  $$('[data-quiz-card]', slot).forEach(el => hydrateQuiz(el, el.dataset.quizCard, el.dataset.quizFallback));
 
   /* game cards: Play Now opens the real game (and joins a room if invited) */
   $$('[data-game-play]', slot).forEach(b => b.onclick = async () => {
@@ -738,8 +738,8 @@ function attachMenu(anchor) {
     { icon: 'file', label: 'Document', onClick: () => pickAndStage('file') },
     { icon: 'mic', label: 'Voice message (hold mic or use 🎤)', onClick: () => startVoiceFlow() },
     '-',
-    { icon: 'bar-chart-3', label: 'Create poll', onClick: () => window.polls?.createDialog(state.activeConv) },
-    { icon: 'graduation-cap', label: 'Create quiz', onClick: () => window.quizzes?.createDialog(state.activeConv) },
+    { icon: 'bar-chart-3', label: 'Create poll', onClick: () => createPollDialog(state.activeConv) },
+    { icon: 'graduation-cap', label: 'Create quiz', onClick: () => createQuizDialog(state.activeConv) },
     { icon: 'gift', label: 'Send a GIF or sticker', onClick: () => composerAction('gif', anchor) },
     { icon: 'gamepad-2', label: 'Share a game', onClick: () => composerAction('games', anchor) },
   ];
@@ -1085,6 +1085,6 @@ if (window.visualViewport) {
   vv.addEventListener('resize', debounce(onResize, 120));
 }
 
-/* expose for other modules */
-window.polls = window.polls || {};
-window.quizzes = window.quizzes || {};
+/* expose for other modules (real functions, not empty stubs) */
+window.polls = { ...(window.polls || {}), hydrate: hydratePoll, createDialog: createPollDialog };
+window.quizzes = { ...(window.quizzes || {}), hydrate: hydrateQuiz, createDialog: createQuizDialog, openRunner: openQuizRunner };
