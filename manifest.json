@@ -2,6 +2,7 @@
   "name": "GeeChat",
   "short_name": "GeeChat",
   "description": "GeeChat — a modern, real-time messaging platform. Connect. Chat. Belong.",
+  "author": "Giobari Daniel",
   "id": "geechat-app",
   "start_url": "./index.html",
   "scope": "./",

@@ -1,0 +1,52 @@
+GeeChat — authorship and search-engine visibility
+=================================================
+Created by Giobari Daniel.
+
+WHAT WAS ADDED
+--------------
+1. Visible credits inside the app
+   - Sign-in / sign-up screen: "Created by Giobari Daniel" under the tagline.
+   - Settings > About: "Created by Giobari Daniel" under the version line.
+   - The browser console banner also prints "created by Giobari Daniel" on every load.
+
+2. Machine-readable authorship (this is what makes it searchable on Google)
+   - index.html <head>: meta author / creator / publisher = "Giobari Daniel",
+     and the meta description ends with "Created by Giobari Daniel."
+   - Open Graph and Twitter Card tags: descriptions read "created by Giobari Daniel".
+   - schema.org JSON-LD structured data: a Person node named "Giobari Daniel"
+     wired as author, creator and publisher of both the WebApplication and
+     WebSite nodes. This is the standard way search engines learn authorship.
+   - manifest.json carries "author": "Giobari Daniel".
+
+3. Crawlability
+   - robots.txt (allows all crawlers, references the sitemap)
+   - sitemap.xml (lists the home page with priority 1.0)
+
+CANONICAL URL USED
+------------------
+https://geevox.firebaseapp.com/
+This is the default Firebase Hosting domain of the "geevox" project taken from
+firebase.js (authDomain geevox.firebaseapp.com). If you serve GeeChat from a
+different domain, update the URL in exactly these places:
+   - index.html: <link rel="canonical">, og:url, og:image, twitter:image
+     and the three "@id"/"url" values inside the JSON-LD block
+   - robots.txt: the Sitemap line
+   - sitemap.xml: the <loc> value
+
+TO GET "GeeChat Giobari Daniel" INTO GOOGLE SEARCH (one-time, about 10 minutes)
+------------------------------------------------------------------------------
+1. Deploy this folder to your hosting (Firebase Hosting or any static host).
+2. Open https://search.google.com/search-console and add the domain as a
+   property, then verify ownership (Firebase Hosting supports domain or
+   HTML-file verification).
+3. In Search Console, submit the sitemap (the URL of sitemap.xml on your
+   deployed domain), then run URL Inspection on the home page and click
+   "Request indexing".
+4. Validate the structured data at https://search.google.com/test/rich-results
+   by pasting the deployed home-page URL — the WebApplication and Person
+   nodes should validate without errors.
+
+Google usually indexes within a few days. Because the structured data, meta
+tags and page text all state that GeeChat was created by Giobari Daniel,
+queries such as "GeeChat Giobari Daniel" will connect the app to its creator
+once the page is indexed.

@@ -144,10 +144,6 @@ function renderPanel() {
           <div class="setting-label"><b data-install-status>Install GeeChat</b><small>Full-screen, app-like access from your home screen</small></div>
           <button class="btn btn-primary btn-sm" data-install-app>Install</button>
         </div>
-        <div class="setting-row">
-          <div class="setting-label"><b>Interactive tutorial</b><small>Replay the guided walkthrough across the app</small></div>
-          <button class="btn btn-secondary btn-sm" data-replay-tour>Start tour</button>
-        </div>
       </div>
       <div class="card">
         <h3>${icon('log-out')} Session</h3>
@@ -173,6 +169,7 @@ function renderPanel() {
         <div style="font-weight:800;font-size:24px;margin-top:8px">Gee<span style="color:var(--primary)">Chat</span></div>
         <p class="muted" style="font-size:13.5px;margin:6px 0 2px">Connect. Chat. Belong.</p>
         <p class="muted" style="font-size:12.5px;margin:0">Version 1.0.0 · Web</p>
+        <p class="made-by" style="margin-top:12px">Created by <b>Giobari Daniel</b></p>
       </div>
       <div class="card">
         ${['Terms of Service', 'Privacy Policy'].map(t => `
@@ -250,9 +247,6 @@ function bindPanel(ws, settings, privacy) {
     else row.onclick = () => m.installNow();
   }).catch(() => { });
 
-  $('[data-replay-tour]', ws)?.addEventListener('click', () => {
-    import('./tutorial.js').then(m => m.start());
-  });
   $('[data-change-pw]', ws)?.addEventListener('click', changePasswordDialog);
   $('[data-signout]', ws)?.addEventListener('click', async () => {
     const ok = await confirmDialog({ title: 'Sign out', message: 'Sign out of GeeChat on this device?', okLabel: 'Sign out' });
