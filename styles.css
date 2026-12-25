@@ -1543,6 +1543,45 @@ body:has(.composer-wrap) .install-fab { translate: 0 -124px; }
 }
 .hl-following-tag svg { width: 15px; height: 15px; }
 
+/* ── Highlights feed: responsive at every viewport size ──────────────── */
+/* Titles truncate instead of pushing the badge/buttons out of the card.
+   minmax(0, 1fr) tracks + flex-basis 0 stop nowrap text and thumb strips
+   from inflating the grid tracks beyond the card width on narrow screens. */
+.hl-feed { grid-template-columns: minmax(0, 1fr); }
+.hl-body { grid-template-columns: minmax(0, 1fr); }
+.hl-title { flex: 1 1 0; min-width: 0; }
+.row-split > .chip { flex: none; }
+.hl-author > .btn-xs, .hl-author > .hl-following-tag { flex: none; }
+
+/* Cover stays fluid but never grows taller than the screen allows */
+.hl-cover { max-height: min(56vh, 440px); }
+
+/* Fullscreen panel widths (phones & tablets): cards stay comfortably readable */
+@media (max-width: 940px) {
+  .hl-feed { max-width: 620px; margin-inline: auto; }
+}
+/* Short landscape viewports: the cover yields room to the actions */
+@media (orientation: landscape) and (max-height: 560px) {
+  .hl-cover { max-height: 200px; }
+}
+/* Small phones: tighter spacing, smaller thumbnails */
+@media (max-width: 400px) {
+  .hl-feed { padding: 8px 10px 16px; gap: 12px; }
+  .hl-body { padding: 11px 12px 12px; gap: 9px; }
+  .hl-cover { aspect-ratio: 16 / 11; }
+  .hl-cover-fallback { font-size: 15px; padding: 14px; }
+  .hl-cover-fallback svg { width: 26px; height: 26px; }
+  .hl-strip img, .hl-strip .moment-text-prev { width: 48px; height: 48px; border-radius: 9px; }
+  .hl-strip .moment-text-prev { width: 48px; font-size: 9.5px; }
+  .hl-author > .avatar { width: 34px; height: 34px; }
+  .hl-title { font-size: 14.5px; }
+  .hl-following-tag { padding: 7px 11px; }
+}
+
+/* Viewer header: long highlight titles never break the row (shared with Moments) */
+.mv-user { min-width: 0; }
+.mv-user b { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ── moment composer: visible upload progress ───────────────────────── */
 .mom-uploads { display: grid; gap: 8px; margin: 2px 0 12px; }
 .mom-upload {
