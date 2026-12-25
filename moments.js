@@ -143,7 +143,7 @@ function paintBody(live, archive) {
           <b style="font-size:14px">${previewLabel(m)}</b>
           <small class="muted">${m.createdAt?.toMillis ? timeAgoShort(m.createdAt.toMillis()) : ''} · ${(m.viewCount || 0)} views</small>
         </div>
-        ${m.items[0]?.thumb ? `<img src="${esc(imgThumb(m.items[0].thumb, 320))}" style="border-radius:12px;max-height:180px;object-fit:cover;width:100%"/>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
+        ${m.items[0]?.thumb ? `<img class="mom-media-full" src="${esc(imgThumb(m.items[0].thumb, 640))}"/>` : m.items[0]?.type === 'text' ? `<div class="moment-text-prev" style="background:${esc(m.items[0].bg || '#7C3AED')}">${esc(m.items[0].text)}</div>` : ''}
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-xs" data-mview="${esc(m.id)}">${icon('eye')} View</button>
           <button class="btn btn-secondary btn-xs" data-mhl="${esc(m.id)}">${icon('star')} Highlight</button>
@@ -167,7 +167,7 @@ function paintBody(live, archive) {
           <span class="chip green btn-xs">${h.visibility === 'everyone' ? 'Everyone' : 'Friends'}</span>
         </div>
         <div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:4px">
-          ${(h.items || []).slice(0, 8).map(it => it.thumb ? `<img src="${esc(imgThumb(it.thumb, 160))}" style="width:64px;height:64px;border-radius:10px;object-fit:cover"/>` : `<span class="moment-text-prev sm" style="background:${esc(it.bg || '#7C3AED')}">${esc((it.text || '').slice(0, 20))}</span>`).join('') || '<span class="muted" style="font-size:13px">Empty</span>'}
+          ${(h.items || []).slice(0, 8).map(it => it.thumb ? `<img src="${esc(imgThumb(it.thumb, 160))}" style="width:64px;height:64px;border-radius:10px;object-fit:contain;background:var(--surface-2)"/>` : `<span class="moment-text-prev sm" style="background:${esc(it.bg || '#7C3AED')}">${esc((it.text || '').slice(0, 20))}</span>`).join('') || '<span class="muted" style="font-size:13px">Empty</span>'}
         </div>
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-xs" data-hview="${esc(h.id)}">${icon('play')} View</button>

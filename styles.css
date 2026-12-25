@@ -1605,6 +1605,15 @@ body:has(.composer-wrap) .install-fab { translate: 0 -124px; }
   width: 100%; max-height: 320px; object-fit: contain; display: block; background: #0B1220;
 }
 
+/* every moment display shows the whole media at any size or ratio —
+   portrait, square and landscape all fit fully, never cropped */
+.mom-media-full {
+  width: 100%; max-height: 280px; object-fit: contain; display: block;
+  border-radius: 12px; background: var(--surface-2);
+}
+.mom-hl-item img { object-fit: contain; background: var(--surface-2); }
+.hl-strip img { object-fit: contain; background: var(--surface-2); }
+
 /* ── workspace page back button (mobile detail panes) ───────────────── */
 .page-top { display: flex; margin-bottom: 2px; }
 
@@ -1695,6 +1704,9 @@ body:has(.composer-wrap) .install-fab { translate: 0 -124px; }
 .ad-note { font-size: 11px; color: var(--text-2); opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ad-body { padding: 8px 10px 10px; }
 .ad-body ins.adsbygoogle { display: block !important; width: 100%; }
+/* when Google explicitly reports no fill, their unit collapses so the
+   dock becomes a slim sponsored bar — a filled creative shows in full */
+.ad-body ins.adsbygoogle[data-ad-status="unfilled"] { display: none !important; }
 @media (max-width: 640px) {
   .ad-note { display: none; }
   .ad-dock-head { padding: 8px 12px 0; }

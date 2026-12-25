@@ -4,9 +4,11 @@
    How it stays out of the app's way:
    - the dock is a real element in the list column's flow, so it reserves
      its own space and never overlays content;
-   - it stays fully collapsed (zero height, invisible, non-interactive)
-     until AdSense explicitly reports data-ad-status="filled" — no empty
-     box, no reserved gap when ads are blocked, offline or unfilled;
+   - the dedicated space becomes visible as soon as the app shell is visible
+     and the real AdSense unit has requested — the creative renders inside
+     when Google fills the slot; if Google reports unfilled (site not yet
+     approved by AdSense, no fill available) their own code auto-hides the
+     unit and the slim sponsored bar remains. Nothing is ever faked;
    - the unit is requested exactly once per page load, and only once the
      app shell is actually visible and measurable (a responsive unit
      inside display:none reports no width and would fail);
@@ -53,14 +55,18 @@ function requestAd(ins, d) {
     console.warn('[GeeChat] sponsored space: request failed —', e?.message || e);
     return; /* dock stays collapsed: zero footprint */
   }
+  /* the space shows from the moment the real unit requests; watchFill
+     keeps syncing the FAB lift while Google decides the fill verdict */
+  expand(d);
   watchFill(ins, d);
 }
 
-/* Expand only on an explicit AdSense "filled" verdict; stay collapsed on
-   "unfilled", ad blockers or silence. No iframe sniffing — AdSense injects
-   a measurement iframe before deciding, so iframe presence cannot be
-   trusted as a fill signal. The attribute observer stays alive until the
-   verdict arrives, however slow the network is. */
+/* Track AdSense's fill verdict for the height sync (a filled unit changes
+   the dock's height; an unfilled one collapses the <ins> via Google's own
+   CSS). No iframe sniffing — AdSense injects a measurement iframe before
+   deciding, so iframe presence cannot be trusted as a fill signal. The
+   attribute observer stays alive until the verdict arrives, however slow
+   the network is. */
 function watchFill(ins, d) {
   let settled = false;
   const mo = new MutationObserver(() => {
