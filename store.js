@@ -10,6 +10,7 @@ export const state = {
   activeConv: null,      // { id, type, data } — conversation currently open
   convList: [],          // rendered conversation summaries
   friends: [],           // friend profiles
+  following: [],         // followed user uids
   groups: [],            // my groups
   unread: { chats: 0, notifs: 0, friendReqs: 0, groupInvites: 0 },
   online: navigator.onLine,

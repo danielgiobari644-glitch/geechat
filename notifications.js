@@ -55,12 +55,13 @@ function notifIcon(n) {
     case 'group_remove': return { i: 'log-out', cls: '' };
     case 'poll': return { i: 'bar-chart-3', cls: '' };
     case 'quiz': return { i: 'graduation-cap', cls: '' };
-    case 'follow': return { i: 'user-plus', cls: '' };
     case 'dq_like': return { i: 'heart', cls: '' };
     case 'dq_reply': return { i: 'message-circle', cls: '' };
     case 'dq_featured': return { i: 'award', cls: 'request' };
     case 'moment_reaction': return { i: 'smile', cls: '' };
     case 'moment_reply': return { i: 'message-circle', cls: '' };
+    case 'highlight_like': return { i: 'heart', cls: '' };
+    case 'follow': return { i: 'user-plus', cls: 'request' };
     case 'mention': return { i: 'at-sign', cls: 'request' };
     default: return { i: 'message-circle', cls: '' };
   }
@@ -120,7 +121,6 @@ export function renderWorkspace() {
   const ws = $('#workspace');
   ws.classList.add('deco');
   if (!selected) {
-    ws.classList.remove('open');   /* mobile: back to the notifications list */
     const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
     ws.innerHTML = emptyState({
       iconName: 'bell', title: 'Select a notification',
@@ -140,10 +140,8 @@ export function renderWorkspace() {
   }
   const n = selected;
   const { i } = notifIcon(n);
-  ws.classList.add('open');   /* mobile: the detail slides in like a chat */
   ws.innerHTML = `
     <div class="page-wrap scroll-y"><div class="page-narrow">
-      <div class="page-top"><button class="icon-btn back-btn" data-ns-back aria-label="Back">${icon('arrow-left')}</button></div>
       <div class="card">
         <div class="row-gap" style="margin-bottom:12px">
           <span class="notif-ico ${notifIcon(n).cls}">${icon(i)}</span>
@@ -156,7 +154,6 @@ export function renderWorkspace() {
       </div>
     </div></div>`;
   renderIcons(ws);
-  $('[data-ns-back]', ws).onclick = () => { selected = null; renderMid(); renderWorkspace(); };
   $('[data-go]', ws).onclick = () => navigate(n);
 }
 

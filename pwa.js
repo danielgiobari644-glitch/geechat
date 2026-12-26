@@ -1,49 +1,87 @@
 /* GeeChat — pwa.js
-   Real installable-PWA plumbing: an attractive floating install button that
-   lives on every screen (welcome/signup included), the genuine
-   beforeinstallprompt flow, honest iOS "Add to Home Screen"
-   instructions, dismissal memory (7 days) and standalone detection. */
+   Real installable-PWA plumbing: the reference install banner with the
+   genuine beforeinstallprompt flow, honest iOS "Add to Home Screen"
+   instructions, dismissal memory (7 days), engagement gating and
+   standalone detection. */
 
-import { state } from './store.js';
+import { state, bus } from './store.js';
 import { $, esc, icon, renderIcons, toast, openModal } from './ui.js';
 
 const DISMISS_KEY = 'geechat.install.dismissedAt';
+const FAB_DISMISS_KEY = 'geechat.install.fabDismissed';
 const ENGAGE_KEY = 'geechat.install.engaged';
-const ENGAGE_THRESHOLD = 2;          /* meaningful interactions before the home banner shows */
+const ENGAGE_THRESHOLD = 2;          /* meaningful interactions before the banner shows */
 const DISMISS_DAYS = 7;
 
 let deferredPrompt = null;
 let bannerShown = false;
-let fabReady = false;
-let initialized = false;
+let pwaInited = false;
+let fabBound = false;
+
+function isStandalone() {
+  return window.matchMedia?.('(display-mode: standalone)').matches
+    || navigator.standalone === true;
+}
+
+function isFabDismissed() {
+  try { return sessionStorage.getItem(FAB_DISMISS_KEY) === '1'; } catch { return false; }
+}
+
+function setFabDismissed() {
+  try { sessionStorage.setItem(FAB_DISMISS_KEY, '1'); } catch { /* */ }
+}
+
+export function updateFloatingInstall() {
+  const wrap = $('#floatingInstallBtn');
+  if (!wrap) return;
+  const shouldHide = isStandalone() || isFabDismissed();
+  wrap.classList.toggle('hidden', shouldHide);
+  wrap.setAttribute('aria-hidden', shouldHide ? 'true' : 'false');
+}
+
+export function initFloatingInstall() {
+  const wrap = $('#floatingInstallBtn');
+  if (!wrap) return;
+  if (!fabBound) {
+    fabBound = true;
+    const actionBtn = $('[data-fab-install]', wrap);
+    const closeBtn = $('[data-fab-dismiss]', wrap);
+    actionBtn?.addEventListener('click', () => installNow());
+    closeBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      setFabDismissed();
+      updateFloatingInstall();
+    });
+    renderIcons(wrap);
+  }
+  updateFloatingInstall();
+}
 
 export function initPWA() {
-  if (initialized) return;   /* boot-time call covers the signup screen; later calls are no-ops */
-  initialized = true;
-  /* standalone = already installed → never show the banner */
-  const standalone = window.matchMedia?.('(display-mode: standalone)').matches
-    || navigator.standalone === true;
+  initFloatingInstall();
+  if (pwaInited) return;
+  pwaInited = true;
+
+  /* standalone = already installed → never show the banner or FAB */
+  const standalone = isStandalone();
 
   window.addEventListener('beforeinstallprompt', e => {
     e.preventDefault();
     deferredPrompt = e;
-    refreshFab();
-    if (!standalone) maybeShowBanner();
+    updateFloatingInstall();
+    if (!isStandalone()) maybeShowBanner();
   });
   window.addEventListener('appinstalled', () => {
     deferredPrompt = null;
     bannerShown = false;
     window.__pwaBanner = 'hide';
     try { localStorage.setItem(DISMISS_KEY, String(Date.now())); } catch { /* */ }
+    updateFloatingInstall();
     toast('GeeChat was installed 🎉', 'success', 3000);
-    refreshFab();
     rerenderHome();
   });
 
-  bindFab();
-  refreshFab();
-
-  /* engagement counter — the home banner appears only after real usage */
+  /* engagement counter — the banner appears only after real usage */
   countEngagement();
   setInterval(countEngagement, 30000);
 
@@ -52,38 +90,6 @@ export function initPWA() {
   if (!standalone && deferredPrompt === null && isIOS()) {
     maybeShowBanner(true);
   }
-}
-
-/* ── floating install button (every screen, signup included) ───────── */
-function isStandalone() {
-  return window.matchMedia?.('(display-mode: standalone)').matches
-    || navigator.standalone === true;
-}
-
-function fabVisible() {
-  if (isStandalone()) return false;          /* already installed */
-  return !recentlyDismissed();               /* respect the 7-day dismissal */
-}
-
-function refreshFab() {
-  const fab = $('#installFab');
-  if (!fab) return;
-  fab.classList.toggle('hidden', !fabVisible());
-  renderIcons(fab);
-}
-
-function bindFab() {
-  const fab = $('#installFab');
-  if (!fab || fabReady) return;
-  fabReady = true;
-  fab.addEventListener('click', e => {
-    if (e.target.closest('[data-ifab-close]')) {
-      e.stopPropagation();
-      dismissBanner();
-      return;
-    }
-    installNow();
-  });
 }
 
 function countEngagement() {
@@ -110,8 +116,7 @@ function recentlyDismissed() {
 
 function maybeShowBanner(forceIOSPath = false) {
   if (bannerShown || recentlyDismissed()) return;
-  const standalone = window.matchMedia?.('(display-mode: standalone)').matches;
-  if (standalone) return;
+  if (isStandalone()) return;
   if (!forceIOSPath && !deferredPrompt && !isIOS()) return;   /* no install path at all yet */
   if (!engaged() && !forceIOSPath) return;
   /* don't interrupt an active conversation */
@@ -128,6 +133,7 @@ export function installNow() {
       if (outcome === 'accepted') toast('Installing GeeChat…', 'success', 2200);
       deferredPrompt = null;
       if (outcome === 'dismissed') dismissBanner();
+      updateFloatingInstall();
     }).catch(() => { });
     return;
   }
@@ -139,12 +145,11 @@ export function dismissBanner() {
   bannerShown = false;
   window.__pwaBanner = 'hide';
   try { localStorage.setItem(DISMISS_KEY, String(Date.now())); } catch { /* */ }
-  refreshFab();
   rerenderHome();
 }
 
 function rerenderHome() {
-  if (state.view === 'home') import('./app.js').then(m => m.renderCurrentView?.());
+  bus.emit('pwa:banner');
 }
 
 function isIOS() {
@@ -174,13 +179,9 @@ export function showIOSInstructions() {
 
 /* settings/profile entry point */
 export function installStatus() {
-  const standalone = window.matchMedia?.('(display-mode: standalone)').matches;
   return {
-    installed: !!standalone,
+    installed: isStandalone(),
     canPrompt: !!deferredPrompt,
     ios: isIOS(),
   };
 }
-
-/* keep the floating button in sync from anywhere (app.js header updates) */
-export function syncInstallUi() { refreshFab(); }
