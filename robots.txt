@@ -1,5 +1,12 @@
-# GeeChat — a modern real-time messaging platform created by Giobari Daniel.
-User-agent: *
+User-agent: Mediapartners-Google
 Allow: /
 
-Sitemap: https://geevox.firebaseapp.com/sitemap.xml
+User-agent: Googlebot
+Allow: /
+
+User-agent: *
+Allow: /
+Allow: /ads.txt
+Allow: /about.html
+Allow: /privacy.html
+Allow: /terms.html

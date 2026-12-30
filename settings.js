@@ -172,14 +172,21 @@ function renderPanel() {
         <span class="logo-mark lg" data-logo></span>
         <div style="font-weight:800;font-size:24px;margin-top:8px">Gee<span style="color:var(--primary)">Chat</span></div>
         <p class="muted" style="font-size:13.5px;margin:6px 0 2px">Connect. Chat. Belong.</p>
-        <p class="muted" style="font-size:12.5px;margin:0">Version 1.0.0 · Web</p>
+        <p class="muted" style="font-size:12.5px;margin:0">Version 3.1.2 · Web</p>
       </div>
       <div class="card">
-        ${['Terms of Service', 'Privacy Policy'].map(t => `
-          <div class="setting-row">
-            <div class="setting-label"><b>${t}</b></div>
-            <button class="btn btn-secondary btn-sm" data-doc="${esc(t)}">View</button>
-          </div>`).join('')}
+        <div class="setting-row">
+          <div class="setting-label"><b>About GeeChat</b></div>
+          <a class="btn btn-secondary btn-sm" href="about.html">View</a>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label"><b>Terms of Service</b></div>
+          <a class="btn btn-secondary btn-sm" href="terms.html">View</a>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label"><b>Privacy Policy</b><small>Includes Google AdSense &amp; cookie details</small></div>
+          <a class="btn btn-secondary btn-sm" href="privacy.html">View</a>
+        </div>
       </div>`;
   }
 

@@ -15,11 +15,12 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="default" />
 <meta name="apple-mobile-web-app-title" content="GeeChat" />
+<meta name="google-adsense-account" content="ca-pub-7360158894573296" />
 <link rel="manifest" href="manifest.json" />
 <link rel="icon" type="image/png" href="favicon.png" />
 <link rel="apple-touch-icon" href="apple-touch-icon.png" />
 <script>
-window.GEECHAT_BUILD = '3.1.1';
+window.GEECHAT_BUILD = '3.1.2';
 </script>
 <script>
 (function () {
@@ -38,8 +39,10 @@ window.__geechatThemePref = pref;
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Caveat:wght@600&display=swap" rel="stylesheet" />
+<link rel="preconnect" href="https://pagead2.googlesyndication.com" crossorigin />
+<link rel="dns-prefetch" href="https://googleads.g.doubleclick.net" />
 <link rel="stylesheet" href="styles.css" />
-<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7360158894573296"
+<script id="adsenseScript" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-7360158894573296"
      crossorigin="anonymous"></script>
 </head>
 <body>
@@ -174,6 +177,48 @@ window.__geechatThemePref = pref;
 <p class="auth-script">Let's chat together <span data-icon="heart"></span></p>
 </section>
 </div>
+<section class="auth-public-info" aria-label="About GeeChat">
+  <div class="api-grid">
+    <article class="api-card glass">
+      <h2>Why People Use GeeChat</h2>
+      <p>GeeChat brings instant one-on-one messaging, public and private groups, 24-hour Moments, community Highlights, polls, quizzes, and a Daily Question into one lightweight web app that works smoothly on phones, tablets, and desktops.</p>
+    </article>
+    <article class="api-card glass">
+      <h2>Built for Real Conversations</h2>
+      <p>Share photos, videos, voice notes, files, and GIFs with live typing indicators and read receipts. Moments accept any aspect ratio with visible upload progress, and saved Highlights let others discover your favourites, follow you, and request to chat.</p>
+    </article>
+    <article class="api-card glass">
+      <h2>Privacy &amp; Control</h2>
+      <p>Your email address stays private, and you control online status, last seen, read receipts, search visibility, and who can reach you. GeeChat uses HTTPS and displays sponsored placements via Google AdSense to keep core messaging free.</p>
+    </article>
+  </div>
+  <div class="api-faq glass">
+    <h2>Frequently Asked Questions</h2>
+    <div class="api-faq-list">
+      <div>
+        <h3>Is GeeChat free to use?</h3>
+        <p>Yes. Creating an account, chatting with friends and groups, posting Moments, and answering Daily Questions are free, supported by non-intrusive ads.</p>
+      </div>
+      <div>
+        <h3>Can I install GeeChat on my phone or computer?</h3>
+        <p>Yes. GeeChat is a Progressive Web App — tap the floating Install App button to add it to your home screen or desktop for full-screen access.</p>
+      </div>
+      <div>
+        <h3>How do I control my privacy and ads?</h3>
+        <p>Manage visibility inside Settings → Privacy, delete your account anytime in Settings → Account, and review cookie and ad personalization options in our Privacy Policy.</p>
+      </div>
+    </div>
+  </div>
+  <footer class="api-foot">
+    <span>© 2026 GeeChat — Connect. Chat. Belong.</span>
+    <nav aria-label="Public information">
+      <a href="about.html">About</a>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Terms of Service</a>
+      <a href="mailto:danielgiobari644@gmail.com">Contact</a>
+    </nav>
+  </footer>
+</section>
 </div>
 <div id="appShell" class="app-shell hidden">
 <nav class="nav-rail glass" aria-label="Main navigation">
@@ -212,25 +257,101 @@ window.__geechatThemePref = pref;
     </button>
   </div>
   <div class="ad-space-body" id="adSpaceBody">
-    <!-- Geechat -->
-    <ins class="adsbygoogle"
-         style="display:block"
-         data-ad-client="ca-pub-7360158894573296"
-         data-ad-slot="2351942841"
-         data-ad-format="auto"
-         data-full-width-responsive="true"></ins>
+    <div class="ad-slot-wrap" id="adSlotWrap">
+      <!-- Geechat -->
+      <ins class="adsbygoogle"
+           style="display:block"
+           data-ad-client="ca-pub-7360158894573296"
+           data-ad-slot="2351942841"
+           data-ad-format="auto"
+           data-full-width-responsive="true"></ins>
+    </div>
+    <div class="ad-standby" id="adStandby" aria-live="polite">
+      <span class="ad-standby-badge">Ad space</span>
+      <p id="adStandbyText">Sponsored slot ready. Ads appear once Google AdSense approves this domain and fills the unit (typically 24–48 hours after setup).</p>
+    </div>
     <script>
-      window.__geechatInitAd = function () {
-        if (window.__geechatAdPushed) return;
-        var ins = document.querySelector('#adSpace ins.adsbygoogle');
-        if (!ins || ins.offsetWidth < 1) return;
-        window.__geechatAdPushed = true;
-        try {
-          (adsbygoogle = window.adsbygoogle || []).push({});
-        } catch (e) {
-          window.__geechatAdPushed = false;
+      (function () {
+        var fillTimer = null;
+        var observer = null;
+        var scriptState = 'loading';
+        var adScript = document.getElementById('adsenseScript');
+        if (adScript) {
+          adScript.addEventListener('load', function () {
+            scriptState = 'loaded';
+            window.__geechatInitAd && window.__geechatInitAd();
+          });
+          adScript.addEventListener('error', function () {
+            scriptState = 'blocked';
+            setAdState('blocked', 'Ad script was blocked by a browser extension or network filter. Disable ad blockers to view sponsored content.');
+          });
         }
-      };
+        function setAdState(state, message) {
+          var space = document.getElementById('adSpace');
+          var text = document.getElementById('adStandbyText');
+          if (space) space.setAttribute('data-ad-state', state);
+          if (text && message) text.textContent = message;
+        }
+        function inspectSlot(ins) {
+          var status = ins.getAttribute('data-ad-status');
+          if (status === 'filled') {
+            clearTimeout(fillTimer);
+            setAdState('filled', '');
+            return true;
+          }
+          if (status === 'unfilled') {
+            clearTimeout(fillTimer);
+            var isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(location.hostname) || location.hostname.indexOf('.run.app') !== -1;
+            setAdState(
+              'unfilled',
+              isLocal
+                ? 'AdSense returned no fill on this preview host. Real ads display on your approved live domain with ads.txt enabled.'
+                : 'No ad available for this slot yet. New units and newly approved domains can take 24–48 hours to start filling.'
+            );
+            return true;
+          }
+          return false;
+        }
+        window.__geechatInitAd = function () {
+          var space = document.getElementById('adSpace');
+          var ins = document.querySelector('#adSpace ins.adsbygoogle');
+          if (!space || !ins || space.classList.contains('collapsed')) return;
+          if (inspectSlot(ins)) return;
+          if (scriptState === 'blocked') {
+            setAdState('blocked', 'Ad script was blocked by a browser extension or network filter. Disable ad blockers to view sponsored content.');
+            return;
+          }
+          var rect = ins.getBoundingClientRect();
+          if (rect.width < 120) return;
+          if (!observer && typeof MutationObserver !== 'undefined') {
+            observer = new MutationObserver(function () { inspectSlot(ins); });
+            observer.observe(ins, { attributes: true, attributeFilter: ['data-ad-status', 'data-adsbygoogle-status'] });
+          }
+          if (window.__geechatAdPushed || ins.getAttribute('data-adsbygoogle-status')) return;
+          window.__geechatAdPushed = true;
+          setAdState('loading', 'Loading sponsored content…');
+          try {
+            (adsbygoogle = window.adsbygoogle || []).push({});
+          } catch (e) {
+            window.__geechatAdPushed = false;
+            console.warn('[GeeChat AdSense]', e && e.message ? e.message : e);
+            setAdState('error', 'Sponsored slot could not initialize. Check console for AdSense details.');
+            return;
+          }
+          clearTimeout(fillTimer);
+          fillTimer = setTimeout(function () {
+            if (inspectSlot(ins)) return;
+            var hasIframe = !!ins.querySelector('iframe');
+            if (hasIframe) {
+              setAdState('filled', '');
+            } else if (!window.adsbygoogle || !window.adsbygoogle.loaded) {
+              setAdState('blocked', 'AdSense did not load (likely blocked by an extension or not yet active on this domain).');
+            } else {
+              setAdState('unfilled', 'Sponsored slot is active and awaiting fill. New domains or ad units can take 24–48 hours to populate.');
+            }
+          }, 5000);
+        };
+      })();
     </script>
   </div>
 </aside>

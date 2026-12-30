@@ -39,7 +39,7 @@ import {
   confirmDialog, debounce,
 } from './ui.js';
 
-const VERSION = '3.1.1';
+const VERSION = '3.1.2';
 
 /* Stale-bundle guard. Two independent freshness probes:
    1. GEECHAT_BUILD — inlined in index.html (always revalidated on navigate)
@@ -289,6 +289,7 @@ async function startApp() {
 }
 
 let adSpaceBound = false;
+let adResizeObserver = null;
 function initAdSpace() {
   const space = $('#adSpace');
   if (!space) return;
@@ -301,7 +302,7 @@ function initAdSpace() {
       document.body.classList.toggle('ad-collapsed', on);
       toggle?.setAttribute('aria-expanded', on ? 'false' : 'true');
       toggle?.setAttribute('aria-label', on ? 'Show sponsored space' : 'Minimize sponsored space');
-      if (!on) requestAnimationFrame(() => window.__geechatInitAd?.());
+      if (!on) setTimeout(() => window.__geechatInitAd?.(), 80);
     };
     applyCollapsed(saved);
     toggle?.addEventListener('click', () => {
@@ -312,8 +313,14 @@ function initAdSpace() {
     window.addEventListener('resize', () => {
       if (!space.classList.contains('collapsed')) window.__geechatInitAd?.();
     }, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      adResizeObserver = new ResizeObserver(() => {
+        if (!space.classList.contains('collapsed')) window.__geechatInitAd?.();
+      });
+      adResizeObserver.observe(space);
+    }
   }
-  requestAnimationFrame(() => window.__geechatInitAd?.());
+  requestAnimationFrame(() => setTimeout(() => window.__geechatInitAd?.(), 60));
 }
 
 /* ═══════════ CONVERSATION LIST ═══════════ */
